@@ -30,8 +30,6 @@ export default function DispatchManifest() {
     setPlanApprovalError,
     planApprovalSuccess,
     setShowCsvModal,
-    benchmarkResult,
-    handleUploadCsv,
     isAuthenticated,
     onRequestSignIn
   } = useOutletContext();
@@ -99,7 +97,7 @@ export default function DispatchManifest() {
         <div className="flex items-center gap-2">
           <button
             id="btn-import-csv-manifest-page"
-            onClick={() => { setShowCsvModal(true); if (!benchmarkResult) handleUploadCsv(); }}
+            onClick={() => setShowCsvModal(true)}
             className="outline-button text-xs whitespace-nowrap"
           >
             <FileSpreadsheet className="h-3.5 w-3.5" />
@@ -210,7 +208,7 @@ export default function DispatchManifest() {
           <div>
             <span className="text-[11px] text-[#69716d] block">Seating Equity</span>
             <strong className="text-base font-bold text-[#2b6e3b]">
-              {loading ? '—' : `${manifestData?.seating_equity_pct ?? 100}%`}
+              {loading ? '—' : (manifestData?.seating_equity_pct != null ? `${manifestData.seating_equity_pct}%` : '—')}
             </strong>
           </div>
           <span className="badge badge-blue text-xs">Balanced</span>
@@ -298,8 +296,11 @@ export default function DispatchManifest() {
               ) : (
                 paginatedRows.map((row, idx) => {
                   const isUnassigned = row.bus_code === 'UNASSIGNED';
+                  const rowKey = isUnassigned
+                    ? `unassigned-${row.area_id}-${row.departure_time || idx}`
+                    : `${row.bus_code}-${row.area_id}`;
                   return (
-                    <tr key={idx} className={isUnassigned ? 'bg-[#fff5f5]' : undefined}>
+                    <tr key={rowKey} className={isUnassigned ? 'bg-[#fff5f5]' : undefined}>
                       <td className="font-bold text-[#18201d] font-mono">
                         {isUnassigned ? (
                           <span className="badge badge-coral text-[10px]">Unassigned</span>
@@ -447,7 +448,7 @@ export default function DispatchManifest() {
               </div>
               <div>
                 <span className="text-[#69716d] block">Campus Gate Arrival</span>
-                <span className="font-bold text-[#18201d]">{selectedTripSheet.campus_arrival || '08:30 AM'}</span>
+                <span className="font-bold text-[#18201d]">{selectedTripSheet.campus_arrival || '—'}</span>
               </div>
             </div>
 
@@ -456,7 +457,7 @@ export default function DispatchManifest() {
               <div className="border border-[#dfe5df] rounded-[8px] p-3 space-y-2 bg-white max-h-60 overflow-y-auto">
                 {selectedTripSheet.stops_detail && selectedTripSheet.stops_detail.length > 0 ? (
                   selectedTripSheet.stops_detail.map((st, i) => (
-                    <div key={i} className="flex items-center justify-between text-xs py-1 border-b border-[#edf1ed] last:border-0">
+                    <div key={st.stop_id || `${st.name}-${i}`} className="flex items-center justify-between text-xs py-1 border-b border-[#edf1ed] last:border-0">
                       <div className="flex items-center gap-2">
                         <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#f0f4f0] text-[#2b6e3b] font-bold">
                           {st.time || `--:--`}
@@ -470,7 +471,7 @@ export default function DispatchManifest() {
                   ))
                 ) : (
                   (selectedTripSheet.stops_list || []).map((st, i) => (
-                    <div key={i} className="flex items-center justify-between text-xs py-1 border-b border-[#edf1ed] last:border-0">
+                    <div key={`stop-${st}-${i}`} className="flex items-center justify-between text-xs py-1 border-b border-[#edf1ed] last:border-0">
                       <span className="font-medium">{i + 1}. {st}</span>
                       <span className="text-[#69716d]">Scheduled Stop</span>
                     </div>

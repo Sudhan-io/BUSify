@@ -44,3 +44,16 @@ Thumbs.db
 *.db-shm
 *.db-wal
 busify.db
+
+# ─── Local report drafts, generated docs & launcher scripts ──────────────────
+*.docx
+*.pdf
+busify.md
+BUSify_Report_Validation.md
+build_and_sync_report.py
+build_busify_report.py
+build_full_report.py
+report_gen/
+docs/generated_figures/
+run_busify.bat
+stop_busify.bat

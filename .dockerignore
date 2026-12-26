@@ -1,0 +1,51 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Databases & WAL/SHM artifacts
+*.db
+*.db-shm
+*.db-wal
+busify.db*
+
+# Version control & CI
+.git
+.github
+.gitignore
+.gitattributes
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# Frontend dependencies & build outputs
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+
+# Large routing & generated data
+osrm_data/
+data/seed/
+
+# Reports, binaries & docs not needed at runtime
+*.docx
+*.pdf
+report_gen/
+docs/
+build_*_report.py
+busify.md
+BUSify_Report_Validation.md
+run_busify.bat
+stop_busify.bat
+*.log

@@ -136,7 +136,7 @@ def test_student_anonymization_collision_resistance():
         hashes.add(h)
     assert len(hashes) == total, "Hashing must have 0 collisions across 5000 IDs"
 
-def test_api_boundary_conditions_and_validation():
+def test_api_boundary_conditions_and_validation(admin_headers):
     """
     Tests API boundary conditions:
     - Sample days = 1 (valid)
@@ -145,16 +145,16 @@ def test_api_boundary_conditions_and_validation():
     - Sample days = 0 (invalid, must fail Pydantic validation with 422)
     """
     # Valid bounds
-    res1 = client.post("/api/simulate", json={"sample_days": 1})
+    res1 = client.post("/api/simulate", json={"sample_days": 1}, headers=admin_headers)
     assert res1.status_code == 200
 
-    res2 = client.post("/api/simulate", json={"sample_days": 14})
+    res2 = client.post("/api/simulate", json={"sample_days": 14}, headers=admin_headers)
     assert res2.status_code == 200
 
     # Invalid upper bound (max 30)
-    res_high = client.post("/api/simulate", json={"sample_days": 50})
+    res_high = client.post("/api/simulate", json={"sample_days": 50}, headers=admin_headers)
     assert res_high.status_code == 422
 
     # Invalid lower bound (min 1)
-    res_low = client.post("/api/simulate", json={"sample_days": 0})
+    res_low = client.post("/api/simulate", json={"sample_days": 0}, headers=admin_headers)
     assert res_low.status_code == 422

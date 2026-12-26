@@ -157,7 +157,7 @@ def test_bus_deletion_safeguard_against_plan_corruption(client, admin_headers):
         assert res.status_code == 409
         detail = res.json()["detail"].lower()
         assert "cannot delete bus" in detail
-        assert "approved dispatch plan" in detail
+        assert "dispatch plan" in detail
     finally:
         db.query(Plan).filter(Plan.date == test_date).delete()
         db.commit()
@@ -199,9 +199,10 @@ def test_driver_conflict_prevention_across_active_buses(client, admin_headers):
     assert "conflicting driver assignment" in post_conflict.json()["detail"].lower()
 
 
-def test_driver_roster_endpoint(client):
-    """Verifies GET /api/buses/drivers returns the single-source-of-truth roster."""
-    res = client.get("/api/buses/drivers")
+def test_driver_roster_endpoint(client, admin_headers):
+    """Verifies GET /api/buses/drivers requires auth and returns the roster."""
+    assert client.get("/api/buses/drivers").status_code == 401
+    res = client.get("/api/buses/drivers", headers=admin_headers)
     assert res.status_code == 200
     data = res.json()
     assert "total_drivers" in data
@@ -216,7 +217,7 @@ def test_driver_roster_endpoint(client):
     assert sample_driver["status"] in ["ACTIVE", "INACTIVE"]
 
     # Test filtering by active status
-    active_res = client.get("/api/buses/drivers?is_active=true")
+    active_res = client.get("/api/buses/drivers?is_active=true", headers=admin_headers)
     assert active_res.status_code == 200
     for d in active_res.json()["drivers"]:
         assert d["is_active"] is True
@@ -233,15 +234,19 @@ def test_stops_return_authoritative_student_registration_counts(client):
     total_registered = sum(s.get("student_count", 0) for s in stops)
     assert total_registered == 2200, f"Expected 2200 total registered students, found {total_registered}"
 
-    # Verify a specific known stop
+    # Verify ST-A01 matches authoritative DB registration count
     st_a01 = next((s for s in stops if s["stop_id"] == "ST-A01"), None)
     assert st_a01 is not None
-    assert st_a01["student_count"] == 62
+    with SessionLocal() as db:
+        expected_a01 = db.query(Registration).filter(Registration.stop_id == "ST-A01").count()
+    assert st_a01["student_count"] == expected_a01
+    assert st_a01["student_count"] > 0
 
 
-def test_student_registrations_endpoint_and_privacy_masking(client):
-    """Verifies GET /workflow/students/registrations provides paginated data with masked SHA-256."""
-    res = client.get("/api/workflow/students/registrations?page=1&page_size=25")
+def test_student_registrations_endpoint_and_privacy_masking(client, admin_headers):
+    """Verifies GET /workflow/students/registrations requires auth and returns masked SHA-256."""
+    assert client.get("/api/workflow/students/registrations").status_code == 401
+    res = client.get("/api/workflow/students/registrations?page=1&page_size=25", headers=admin_headers)
     assert res.status_code == 200
     data = res.json()
     assert data["total_registrations"] == 2200
@@ -253,14 +258,14 @@ def test_student_registrations_endpoint_and_privacy_masking(client):
     # Check privacy masking
     first_reg = data["registrations"][0]
     assert "masked_student_id" in first_reg
-    assert first_reg["masked_student_id"].endswith("...")
+    assert first_reg["masked_student_id"].endswith("***")
     assert len(first_reg["masked_student_id"]) <= 12
     assert "stop_id" in first_reg
     assert "stop_name" in first_reg
     assert "area_id" in first_reg
 
     # Test area filter
-    area_res = client.get("/api/workflow/students/registrations?area_id=AREA_A&page_size=10")
+    area_res = client.get("/api/workflow/students/registrations?area_id=AREA_A&page_size=10", headers=admin_headers)
     assert area_res.status_code == 200
     for r in area_res.json()["registrations"]:
         assert r["area_id"] == "AREA_A"

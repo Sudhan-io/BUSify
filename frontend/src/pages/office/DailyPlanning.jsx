@@ -31,10 +31,26 @@ export default function DailyPlanning() {
     SCENARIOS,
     comparisonChartData,
     manifestData,
-    loading
+    loading,
+    manifestError
   } = useOutletContext();
 
   const hasComparisonData = comparisonChartData && comparisonChartData.length > 0;
+  const hasStanding = (manifestData?.total_standing ?? 0) > 0;
+  const readinessLabel = loading
+    ? 'Loading Plan…'
+    : manifestError || !manifestData
+    ? 'Plan Unavailable'
+    : hasStanding
+    ? 'Standing Overflow'
+    : 'Plan Ready for Review';
+  const readinessClass = loading
+    ? 'badge-blue'
+    : manifestError || !manifestData
+    ? 'badge-rose'
+    : hasStanding
+    ? 'badge-coral'
+    : 'badge-sage';
 
   const STEPS = [
     { num: 1, label: 'Date & Scenario', icon: Calendar, desc: 'Calibrate academic timetable' },
@@ -182,7 +198,7 @@ export default function DailyPlanning() {
             <button
               type="button"
               onClick={() => setCurrentStep(2)}
-              className="btn btn-primary flex items-center gap-2 text-xs"
+              className="coral-button text-xs"
             >
               Continue to Solver Constraints
               <ArrowRight className="h-3.5 w-3.5" />
@@ -212,7 +228,7 @@ export default function DailyPlanning() {
                 <Bus className="h-4 w-4 text-[#18201d]" />
               </div>
               <div className="text-2xl font-serif font-bold text-[#18201d]">
-                {manifestData?.total_active_buses ?? 50} <span className="text-xs font-sans font-normal text-[#69716d]">Buses</span>
+                {manifestData?.total_active_buses ?? '—'} <span className="text-xs font-sans font-normal text-[#69716d]">Buses</span>
               </div>
               <p className="text-[11px] text-[#69716d] leading-tight">
                 Global fleet upper bound constraint (sum of buses &le; total fleet size). All active depot vehicles.
@@ -238,7 +254,7 @@ export default function DailyPlanning() {
                 <Users className="h-4 w-4 text-[#ff6b00]" />
               </div>
               <div className="text-2xl font-serif font-bold text-[#18201d]">
-                {manifestData?.bus_capacity ?? 55} <span className="text-xs font-sans font-normal text-[#69716d]">Seats / Bus</span>
+                {manifestData?.bus_capacity ?? '—'} <span className="text-xs font-sans font-normal text-[#69716d]">Seats / Bus</span>
               </div>
               <p className="text-[11px] text-[#69716d] leading-tight">
                 Standard seated vehicle capacity across active college transit fleet.
@@ -265,7 +281,7 @@ export default function DailyPlanning() {
             </h4>
             <p className="text-xs text-[#69716d] font-mono leading-relaxed bg-white p-3 rounded border border-[#dfe5df]">
               Minimize: 10.0 &times; &sum; Standing(a) + 1.0 &times; &sum; EmptySeats(a) + 0.5 &times; &sum; |Allocation(a) - Baseline(a)|<br />
-              Subject to: &sum; Buses(a) &le; 50, Buses(a) &ge; 2 for all zones a &isin; &#123;A, B, C, D, E&#125;
+              Subject to: &sum; Buses(a) &le; {manifestData?.total_active_buses ?? 'FleetSize'}, Buses(a) &ge; 2 for all zones a &isin; &#123;A, B, C, D, E&#125;
             </p>
             <p className="text-[11px] text-[#69716d]">
               *Note: Zero standing is a high-penalty objective target. If scenario ridership surges beyond physical fleet capacity, standing students physically occur.
@@ -276,7 +292,7 @@ export default function DailyPlanning() {
             <button
               type="button"
               onClick={() => setCurrentStep(1)}
-              className="btn btn-secondary flex items-center gap-2 text-xs"
+              className="outline-button text-xs"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back to Date & Scenario
@@ -284,7 +300,7 @@ export default function DailyPlanning() {
             <button
               type="button"
               onClick={() => setCurrentStep(3)}
-              className="btn btn-primary flex items-center gap-2 text-xs"
+              className="coral-button text-xs"
             >
               Review Allocation & Equity
               <ArrowRight className="h-3.5 w-3.5" />
@@ -311,8 +327,8 @@ export default function DailyPlanning() {
                     className="h-80 rounded-[8px] bg-[#f7f8f5] animate-pulse"
                   >
                     <div className="flex h-full items-end gap-4 px-8 pb-8">
-                      {[45, 70, 55, 85, 62].map((height, index) => (
-                        <div key={index} className="flex-1 rounded-t bg-[#dfe5df]" style={{ height: `${height}%` }} />
+                      {[45, 70, 55, 85, 62].map((height) => (
+                        <div key={`skel-${height}`} className="flex-1 rounded-t bg-[#dfe5df]" style={{ height: `${height}%` }} />
                       ))}
                     </div>
                   </div>
@@ -366,7 +382,7 @@ export default function DailyPlanning() {
                   <div className="flex items-center justify-between p-2 rounded bg-[#f7f8f5] border border-[#dfe5df]">
                     <span className="text-[#69716d]">Seating Equity</span>
                     <span className="font-bold text-[#2b6e3b]">
-                      {loading ? '—' : (manifestData?.seating_equity_pct != null ? `${manifestData.seating_equity_pct}%` : '100%')}
+                      {loading ? '—' : (manifestData?.seating_equity_pct != null ? `${manifestData.seating_equity_pct}%` : '—')}
                     </span>
                   </div>
                   <div className="flex items-center justify-between p-2 rounded bg-[#f7f8f5] border border-[#dfe5df]">
@@ -416,12 +432,12 @@ export default function DailyPlanning() {
                         No corridor allocation data is available for this date and scenario.
                       </td>
                     </tr>
-                  ) : (comparisonChartData || []).map((row, idx) => {
+                  ) : (comparisonChartData || []).map((row) => {
                     const diff = row.optimized_seats - row.baseline_seats;
-                    const busCap = manifestData?.bus_capacity || 55;
-                    const diffBuses = Math.round(diff / busCap);
+                    const busCap = manifestData?.bus_capacity;
+                    const diffBuses = Number.isFinite(busCap) && busCap > 0 ? Math.round(diff / busCap) : null;
                     return (
-                      <tr key={idx}>
+                      <tr key={row.name}>
                         <td className="font-bold text-[#18201d]">{row.name}</td>
                         <td>
                           <span className="badge badge-sage font-mono font-bold">{row.buses} Buses</span>
@@ -430,7 +446,9 @@ export default function DailyPlanning() {
                         <td className="font-mono text-[#69716d]">{row.baseline_seats} seats</td>
                         <td className="font-mono font-semibold text-[#ff6b00]">{row.demand} students</td>
                         <td>
-                          {diffBuses > 0 ? (
+                          {diffBuses == null ? (
+                            <span className="badge badge-blue text-[10px]">—</span>
+                          ) : diffBuses > 0 ? (
                             <span className="badge badge-sage text-[10px]">+{diffBuses} Buses Shifted Here</span>
                           ) : diffBuses < 0 ? (
                             <span className="badge badge-coral text-[10px]">{diffBuses} Buses Reallocated</span>
@@ -450,7 +468,7 @@ export default function DailyPlanning() {
             <button
               type="button"
               onClick={() => setCurrentStep(2)}
-              className="btn btn-secondary flex items-center gap-2 text-xs"
+              className="outline-button text-xs"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back to Constraints
@@ -458,7 +476,7 @@ export default function DailyPlanning() {
             <button
               type="button"
               onClick={() => setCurrentStep(4)}
-              className="btn btn-primary flex items-center gap-2 text-xs"
+              className="coral-button text-xs"
             >
               Proceed to Confirmation
               <ArrowRight className="h-3.5 w-3.5" />
@@ -478,7 +496,7 @@ export default function DailyPlanning() {
                 Verify readiness checklist before opening operational driver trip sheets and GPS manifests.
               </p>
             </div>
-            <span className="badge badge-sage text-xs">Plan Ready for Approval</span>
+            <span className={`badge ${readinessClass} text-xs`}>{readinessLabel}</span>
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -508,13 +526,13 @@ export default function DailyPlanning() {
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="h-4 w-4 text-[#2b6e3b]" />
                   <span>
-                    Fleet Deployed: <strong>{manifestData?.total_active_buses ?? 50} buses ({manifestData?.total_seats_deployed ?? '—'} seats)</strong>
+                    Fleet Deployed: <strong>{manifestData?.total_active_buses ?? '—'} buses ({manifestData?.total_seats_deployed ?? '—'} seats)</strong>
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="h-4 w-4 text-[#2b6e3b]" />
                   <span>
-                    Seating Equity Metric: <strong>{manifestData?.seating_equity_pct ?? 100}% achieved</strong>
+                    Seating Equity Metric: <strong>{manifestData?.seating_equity_pct != null ? `${manifestData.seating_equity_pct}% achieved` : '—'}</strong>
                   </span>
                 </div>
               </div>
@@ -526,15 +544,15 @@ export default function DailyPlanning() {
                   Next Operational Phase: Dispatch Manifest
                 </h4>
                 <p className="text-xs text-[#69716d] leading-relaxed">
-                  Approving this daily plan advances to the Dispatch Manifest tab, where bus-to-driver assignments, boarding stop sequences, and departure trip sheets can be printed or broadcast to drivers.
+                  Review the Dispatch Manifest tab to inspect bus-to-driver assignments, boarding stop sequences, and formally approve and persist driver trip sheets.
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => navigate('/office/manifest')}
-                className="btn btn-primary w-full flex items-center justify-center gap-2 text-xs py-2.5 font-bold"
+                className="coral-button w-full justify-center text-xs py-2.5 font-bold"
               >
-                Approve Planning & Open Dispatch Manifest
+                Review Dispatch Manifest
                 <ArrowRight className="h-4 w-4" />
               </button>
             </div>
@@ -544,7 +562,7 @@ export default function DailyPlanning() {
             <button
               type="button"
               onClick={() => setCurrentStep(3)}
-              className="btn btn-secondary flex items-center gap-2 text-xs"
+              className="outline-button text-xs"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
               Back to Allocation Review

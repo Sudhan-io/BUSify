@@ -1,46 +1,77 @@
 """
-routes_auth.py — Login endpoint that issues JWT tokens.
+routes_auth.py — Login and logout endpoints that issue/revoke JWT tokens.
 
 POST /api/auth/token
   Body: { "username": "transport_officer", "password": "..." }
-  Returns: { "access_token": "...", "token_type": "bearer" }
+  Returns: { "access_token": "...", "token_type": "bearer", ... }
 
-In production, replace the hardcoded credential check with a database User model
-and bcrypt password verification (passlib[bcrypt]).
+POST /api/auth/logout
+  Header: Authorization: Bearer <token>
+  Revokes the token's jti immediately.
 """
 
-from fastapi import APIRouter, HTTPException, status
-from pydantic import BaseModel
+import hmac
+import os
+import threading
+import time
+from collections import deque
+from typing import Annotated
 
-from backend.app.auth.auth_service import create_access_token
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, Field
+
+from backend.app.auth.auth_service import create_access_token, require_auth, revoke_token
 from backend.app.config import settings
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
+_LOGIN_RATE_LIMIT = 10
+_LOGIN_WINDOW_SECONDS = 60.0
+_MAX_TRACKED_IPS = 4096
+_login_attempts_lock = threading.Lock()
+_login_attempts: dict[str, deque[float]] = {}
+_DUMMY_PASSWORD_BYTES = b"busify-dummy-password-padding-for-constant-time-compare"
+
+
+def _check_login_rate_limit(client_ip: str) -> None:
+    now = time.monotonic()
+    cutoff = now - _LOGIN_WINDOW_SECONDS
+    with _login_attempts_lock:
+        if len(_login_attempts) >= _MAX_TRACKED_IPS and client_ip not in _login_attempts:
+            stale_ips = [ip for ip, dq in _login_attempts.items() if not dq or dq[-1] < cutoff]
+            for ip in stale_ips:
+                _login_attempts.pop(ip, None)
+            if len(_login_attempts) >= _MAX_TRACKED_IPS:
+                _login_attempts.pop(next(iter(_login_attempts)), None)
+
+        dq = _login_attempts.setdefault(client_ip, deque())
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if len(dq) >= _LOGIN_RATE_LIMIT:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many login attempts. Please wait a minute before retrying.",
+                headers={"Retry-After": str(int(_LOGIN_WINDOW_SECONDS))},
+            )
+        dq.append(now)
+
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=256)
 
 
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     expires_in_minutes: int
-    # Returned explicitly so clients can gate UI on role without decoding the
-    # JWT payload themselves (which is fragile and duplicates signing concerns).
     role: str
     name: str
 
 
-# ---------------------------------------------------------------------------
-# PRODUCTION TODO: Replace this hardcoded check with a database User model
-# using bcrypt: https://passlib.readthedocs.io/en/stable/lib/passlib.hash.bcrypt.html
-# Store users with: INSERT INTO users (username, hashed_password, role) VALUES (...)
-# ---------------------------------------------------------------------------
 _STATIC_CREDENTIALS = {
     "transport_officer": {
-        "password_env_var": "TRANSPORT_OFFICER_PASSWORD",  # Must be set in .env
+        "password_env_var": "TRANSPORT_OFFICER_PASSWORD",
         "role": "transport_officer",
         "name": "VSB Transport Officer",
     },
@@ -53,15 +84,18 @@ _STATIC_CREDENTIALS = {
 
 
 @router.post("/token", response_model=TokenResponse)
-def login(payload: LoginRequest):
+def login(payload: LoginRequest, request: Request):
     """
     Issues a signed JWT token for authenticated transport officers and admins.
-    Tokens expire after JWT_ACCESS_TOKEN_EXPIRE_MINUTES (default: 480 = 8 hours).
+    Enforces bounded per-IP rate limiting and constant-time UTF-8 verification.
     """
-    import os
+    client_ip = request.client.host if request.client else "unknown"
+    _check_login_rate_limit(client_ip)
 
+    provided_bytes = payload.password.encode("utf-8", errors="replace")
     user = _STATIC_CREDENTIALS.get(payload.username)
     if not user:
+        hmac.compare_digest(provided_bytes, _DUMMY_PASSWORD_BYTES)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password.",
@@ -72,8 +106,9 @@ def login(payload: LoginRequest):
         getattr(settings, user["password_env_var"], None)
         or os.environ.get(user["password_env_var"], "")
     )
-    import hmac
-    if not expected_password or not hmac.compare_digest(payload.password, expected_password):
+    expected_bytes = expected_password.encode("utf-8") if expected_password else _DUMMY_PASSWORD_BYTES
+    match = hmac.compare_digest(provided_bytes, expected_bytes)
+    if not expected_password or not match:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password.",
@@ -95,3 +130,10 @@ def login(payload: LoginRequest):
         role=user["role"],
         name=user["name"],
     )
+
+
+@router.post("/logout")
+def logout(user: Annotated[dict, Depends(require_auth)]):
+    """Revokes the caller's current JWT token immediately."""
+    revoke_token(user)
+    return {"success": True, "message": "Signed out successfully."}

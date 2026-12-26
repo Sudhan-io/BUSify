@@ -88,7 +88,7 @@ def test_api_routes_endpoint_includes_map_and_time_fields():
     """
     MAP-001: GET /api/routes must return itineraries with arrival_time and cumulative_passengers.
     """
-    response = client.get("/api/routes?area_id=AREA_A")
+    response = client.get("/api/routes?area_id=AREA_A&date=2026-10-15")
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "SUCCESS"

@@ -75,35 +75,41 @@ def test_api_institution_persistence_and_active_switching(admin_headers):
         "default_capacity": 55,
     }
     res_create = client.post("/api/institutions", json=payload, headers=admin_headers)
-    assert res_create.status_code == 200
+    assert res_create.status_code == 201
     created_id = res_create.json()["institution"]["id"]
 
-    # Verify created record in a fresh database session
-    with SessionLocal() as db:
-        db_inst = db.query(Institution).filter(Institution.id == created_id).first()
-        assert db_inst is not None
-        assert db_inst.name == "Bannari Amman Institute of Technology"
-        assert db_inst.is_active is True
+    try:
+        # Verify created record in a fresh database session
+        with SessionLocal() as db:
+            db_inst = db.query(Institution).filter(Institution.id == created_id).first()
+            assert db_inst is not None
+            assert db_inst.name == "Bannari Amman Institute of Technology"
+            assert db_inst.is_active is True
 
-    # Switch active back to VSB_KARUR
-    res_switch = client.post(
-        "/api/institutions/active",
-        json={"institution_id": "VSB_KARUR"},
-        headers=admin_headers,
-    )
-    assert res_switch.status_code == 200
-    assert res_switch.json()["active_institution"]["id"] == "VSB_KARUR"
+        # Switch active back to VSB_KARUR
+        res_switch = client.post(
+            "/api/institutions/active",
+            json={"institution_id": "VSB_KARUR"},
+            headers=admin_headers,
+        )
+        assert res_switch.status_code == 200
+        assert res_switch.json()["active_institution"]["id"] == "VSB_KARUR"
 
-    # Confirm active state in fresh DB session
-    with SessionLocal() as db:
-        vsb = db.query(Institution).filter(Institution.id == "VSB_KARUR").first()
-        assert vsb.is_active is True
-        bit = db.query(Institution).filter(Institution.id == created_id).first()
-        assert bit.is_active is False
-
-        # Cleanup
-        db.delete(bit)
-        db.commit()
+        # Confirm active state in fresh DB session
+        with SessionLocal() as db:
+            vsb = db.query(Institution).filter(Institution.id == "VSB_KARUR").first()
+            assert vsb.is_active is True
+            bit = db.query(Institution).filter(Institution.id == created_id).first()
+            assert bit.is_active is False
+    finally:
+        with SessionLocal() as db:
+            vsb = db.query(Institution).filter(Institution.id == "VSB_KARUR").first()
+            if vsb:
+                vsb.is_active = True
+            bit = db.query(Institution).filter(Institution.id == created_id).first()
+            if bit:
+                db.delete(bit)
+            db.commit()
 
 def test_canonical_campus_coordinates_match_settings():
     """Verify GET /api/institutions/active returns canonical coordinates (M-02)."""

@@ -10,17 +10,14 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "autoprefixer": "^10.6.1",
     "axios": "^1.20.0",
     "leaflet": "^1.9.4",
     "lucide-react": "^1.55.0",
-    "postcss": "^8.5.29",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-leaflet": "^5.0.0",
     "react-router-dom": "^7.18.4",
-    "recharts": "^3.10.1",
-    "tailwindcss": "^4.3.3"
+    "recharts": "^3.10.1"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.3.3",
@@ -28,6 +25,8 @@
     "@types/react-dom": "^19.2.7",
     "@vitejs/plugin-react": "^6.1.1",
     "oxlint": "^1.81.0",
+    "postcss": "^8.5.29",
+    "tailwindcss": "^4.3.3",
     "vite": "^8.3.0"
   }
 }

@@ -1,9 +1,12 @@
-from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlalchemy import Column, Integer, String, ForeignKey, UniqueConstraint
 from backend.app.database import Base
 
 class DemandObservation(Base):
     """Historical or logged actual ridership count at a stop."""
     __tablename__ = "demand_obs"
+    __table_args__ = (
+        UniqueConstraint("stop_id", "date", "slot", name="uq_demand_obs_stop_date_slot"),
+    )
 
     obs_id = Column(Integer, primary_key=True, autoincrement=True)
     stop_id = Column(String(32), ForeignKey("stops.stop_id"), nullable=False, index=True)

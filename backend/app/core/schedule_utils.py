@@ -32,6 +32,8 @@ def to_time(value: str | time | datetime | None) -> time | None:
     text = str(value).strip()
     if not text:
         return None
+    if text in ("24:00", "24:00:00"):
+        return time(0, 0)
 
     for fmt in _ACCEPTED_FORMATS:
         try:
@@ -61,13 +63,26 @@ def format_12h(value: str | time | datetime | None, default: str = UNKNOWN_TIME)
 
 def clamp_to(value: time, earliest: time, latest: time) -> tuple[time, bool]:
     """
-    Clamps `value` into [earliest, latest].
+    Clamps `value` into [earliest, latest], handling overnight wrap-around
+    windows where `earliest > latest` (e.g. 22:00 to 06:00).
 
     Returns (clamped_value, was_clamped) so callers can surface infeasible
     schedules instead of silently presenting impossible times.
     """
-    if value < earliest:
-        return earliest, True
-    if value > latest:
-        return latest, True
-    return value, False
+    if earliest <= latest:
+        if value < earliest:
+            return earliest, True
+        if value > latest:
+            return latest, True
+        return value, False
+
+    # Overnight window: valid if value >= earliest or value <= latest.
+    if value >= earliest or value <= latest:
+        return value, False
+
+    val_m = value.hour * 60 + value.minute
+    early_m = earliest.hour * 60 + earliest.minute
+    late_m = latest.hour * 60 + latest.minute
+    dist_to_early = early_m - val_m
+    dist_to_late = val_m - late_m
+    return (earliest if dist_to_early <= dist_to_late else latest), True

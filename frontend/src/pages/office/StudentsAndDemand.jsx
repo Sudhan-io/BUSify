@@ -3,52 +3,75 @@ import { useOutletContext } from 'react-router-dom';
 import { Search, Users, MapPin, ChevronLeft, ChevronRight, ShieldCheck } from 'lucide-react';
 import usePageTitle from '../../hooks/usePageTitle';
 import api from '../../services/api';
+import { describeError } from '../../services/auth';
 
 export default function StudentsAndDemand() {
   usePageTitle('Students & Demand');
   const {
     stopsList,
     manifestData,
-    selectedArea,
-    setSelectedArea,
     loading
   } = useOutletContext();
 
   const [activeTab, setActiveTab] = useState('STOPS'); // 'STOPS' | 'ROSTER'
+  const [zoneFilter, setZoneFilter] = useState('ALL');
   const [searchFilter, setSearchFilter] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
 
   // Roster pagination and state
   const [rosterData, setRosterData] = useState({ total_registrations: 0, registrations: [], page: 1, total_pages: 1 });
-  const [rosterLoading, setRosterLoading] = useState(false);
+  const [settledRosterKey, setSettledRosterKey] = useState(null);
+  const [rosterError, setRosterError] = useState(null);
   const [rosterPage, setRosterPage] = useState(1);
 
-  const totalRegistered = (stopsList || []).reduce((acc, st) => acc + (st.student_count || 0), 0);
+  // Debounce search filter for API calls
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSearch(searchFilter);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [searchFilter]);
+
+  const hasStops = Array.isArray(stopsList) && stopsList.length > 0;
+  const totalRegistered = hasStops
+    ? stopsList.reduce((acc, st) => acc + (Number.isFinite(st.student_count) ? st.student_count : 0), 0)
+    : null;
   const filteredStops = (stopsList || []).filter(st => {
-    const matchesArea = selectedArea === 'ALL' || st.area_id === selectedArea;
-    const matchesSearch = !searchFilter.trim() ||
-      st.name.toLowerCase().includes(searchFilter.toLowerCase()) ||
-      (st.stop_id && st.stop_id.toLowerCase().includes(searchFilter.toLowerCase()));
+    const matchesArea = zoneFilter === 'ALL' || st.area_id === zoneFilter;
+    const q = searchFilter.trim().toLowerCase();
+    const matchesSearch = !q ||
+      (st.name && st.name.toLowerCase().includes(q)) ||
+      (st.stop_id && st.stop_id.toLowerCase().includes(q));
     return matchesArea && matchesSearch;
   });
 
+  const rosterQueryKey = `${zoneFilter}|${debouncedSearch}|${rosterPage}`;
+  const rosterLoading = activeTab === 'ROSTER' && settledRosterKey !== rosterQueryKey;
+
   useEffect(() => {
-    if (activeTab === 'ROSTER') {
-      let isMounted = true;
-      api.getStudentRegistrations(selectedArea, null, searchFilter, rosterPage, 25)
-        .then(res => {
-          if (isMounted && res) {
-            setRosterData(res);
-          }
-        })
-        .catch(err => {
-          console.error("Failed to load registrations:", err);
-        })
-        .finally(() => {
-          if (isMounted) setRosterLoading(false);
-        });
-      return () => { isMounted = false; };
-    }
-  }, [activeTab, selectedArea, searchFilter, rosterPage]);
+    if (activeTab !== 'ROSTER') return;
+    const controller = new AbortController();
+    let isMounted = true;
+    api.getStudentRegistrations(zoneFilter, null, debouncedSearch, rosterPage, 25, controller.signal)
+      .then(res => {
+        if (isMounted && res) {
+          setRosterData(res);
+          setRosterError(null);
+        }
+      })
+      .catch(err => {
+        if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || err?.name === 'AbortError') return;
+        console.error("Failed to load registrations:", err);
+        if (isMounted) setRosterError(describeError(err));
+      })
+      .finally(() => {
+        if (isMounted) setSettledRosterKey(rosterQueryKey);
+      });
+    return () => {
+      isMounted = false;
+      controller.abort();
+    };
+  }, [activeTab, zoneFilter, debouncedSearch, rosterPage, rosterQueryKey]);
 
   return (
     <div className="space-y-6">
@@ -66,7 +89,7 @@ export default function StudentsAndDemand() {
             {stopsList?.length || 0} Boarding Stops
           </span>
           <span className="badge badge-coral text-xs">
-            {totalRegistered || manifestData?.total_expected_riders || 2200} Commuters
+            {totalRegistered != null ? `${totalRegistered.toLocaleString()} Commuters` : '— Commuters'}
           </span>
         </div>
       </div>
@@ -81,7 +104,7 @@ export default function StudentsAndDemand() {
         <div className="card py-3 px-4">
           <span className="text-[11px] text-[#69716d] block">Total Registered Commuters</span>
           <strong className="text-base font-bold text-[#18201d]">
-            {totalRegistered || 2200} Students
+            {totalRegistered != null ? `${totalRegistered.toLocaleString()} Students` : '—'}
           </strong>
           <span className="text-[10px] text-[#2b6e3b] block mt-0.5">Verified Database Registrations</span>
         </div>
@@ -95,7 +118,7 @@ export default function StudentsAndDemand() {
         <div className="card py-3 px-4">
           <span className="text-[11px] text-[#69716d] block">Average Stop Density</span>
           <strong className="text-base font-bold text-[#18201d]">
-            {stopsList?.length ? Math.round((totalRegistered || 2200) / stopsList.length) : 0} riders/stop
+            {hasStops && totalRegistered != null ? `${Math.round(totalRegistered / stopsList.length)} riders/stop` : '—'}
           </strong>
           <span className="text-[10px] text-[#69716d] block mt-0.5">Balanced Cluster Loading</span>
         </div>
@@ -146,6 +169,7 @@ export default function StudentsAndDemand() {
               <Search className="h-3.5 w-3.5 text-[#69716d] absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
+                aria-label={activeTab === 'STOPS' ? 'Search stops' : 'Search registrations by stop or ID'}
                 placeholder={activeTab === 'STOPS' ? "Search stops..." : "Search stop or ID..."}
                 value={searchFilter}
                 onChange={(e) => { setSearchFilter(e.target.value); setRosterPage(1); }}
@@ -157,9 +181,9 @@ export default function StudentsAndDemand() {
               {['ALL', 'AREA_A', 'AREA_B', 'AREA_C', 'AREA_D', 'AREA_E'].map((area) => (
                 <button
                   key={area}
-                  onClick={() => { setSelectedArea(area); setRosterPage(1); }}
+                  onClick={() => { setZoneFilter(area); setRosterPage(1); }}
                   className={`px-2.5 py-1 text-xs rounded font-semibold transition-colors ${
-                    selectedArea === area
+                    zoneFilter === area
                       ? 'bg-[#18201d] text-white'
                       : 'bg-[#ebeee8] text-[#69716d] hover:text-[#18201d]'
                   }`}
@@ -229,7 +253,13 @@ export default function StudentsAndDemand() {
                   </tr>
                 </thead>
                 <tbody>
-                  {rosterLoading ? (
+                  {rosterError ? (
+                    <tr>
+                      <td colSpan={6} className="text-center py-6 text-xs text-[#c0392b]">
+                        Could not load registrations: {rosterError}
+                      </td>
+                    </tr>
+                  ) : rosterLoading ? (
                     <tr>
                       <td colSpan={6} className="text-center py-6 text-xs text-[#69716d]">
                         Loading registrations from database...
@@ -256,7 +286,7 @@ export default function StudentsAndDemand() {
                         <td>
                           <span className="badge badge-sage text-[10px] flex items-center gap-1 w-fit">
                             <ShieldCheck className="h-3 w-3" />
-                            <span>SHA-256 Masked</span>
+                            <span>HMAC-SHA256 Masked</span>
                           </span>
                         </td>
                       </tr>

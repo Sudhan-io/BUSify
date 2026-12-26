@@ -93,7 +93,7 @@ export default function RoutesAndMap() {
             stops={currentZoneStops}
             activeRoutes={activeRoutes}
             campusCenter={[activeInstitution?.campus_lat ?? CANONICAL_CAMPUS_COORDINATES.lat, activeInstitution?.campus_lng ?? CANONICAL_CAMPUS_COORDINATES.lng]}
-            campusName={activeInstitution?.name || 'VSB Engineering College Transit Hub'}
+            campusName={activeInstitution?.name || 'Campus Transit Hub'}
             activeInstitution={activeInstitution}
             onSelectInstitution={onSelectInstitution}
             institutionsList={institutionsList}
@@ -121,7 +121,7 @@ export default function RoutesAndMap() {
             ) : (
               currentZoneStops.map((st, i) => (
                 <div
-                  key={st.stop_id || i}
+                  key={st.stop_id || `${st.name}-${i}`}
                   className="p-2.5 rounded-[7px] border border-[#dfe5df] bg-[#f7f8f5] flex items-center justify-between text-xs"
                 >
                   <div className="flex items-center gap-2">
@@ -131,9 +131,9 @@ export default function RoutesAndMap() {
                     <div>
                       <div className="font-semibold text-[#18201d]">{st.name}</div>
                       <div className="text-[10px] text-[#69716d] font-mono">
-                        {typeof st.lat === 'number' && typeof st.lng === 'number'
-                          ? `${st.lat.toFixed(4)}, ${st.lng.toFixed(4)}`
-                          : (st.lat && st.lng ? `${st.lat}, ${st.lng}` : 'Coordinates auto-calculated')}
+                        {Number.isFinite(st.lat) && Number.isFinite(st.lon)
+                          ? `${st.lat.toFixed(4)}, ${st.lon.toFixed(4)}`
+                          : (st.lat != null && st.lon != null ? `${st.lat}, ${st.lon}` : 'Coordinates unavailable')}
                       </div>
                     </div>
                   </div>
@@ -166,14 +166,14 @@ export default function RoutesAndMap() {
               </div>
             ) : (
               activeRoutes.map((rt, idx) => (
-                <div key={idx} className="p-3 rounded-[8px] border border-[#dfe5df] bg-white space-y-2 text-xs">
+                <div key={rt.bus_code || rt.route_id || `${selectedArea}-route-${idx}`} className="p-3 rounded-[8px] border border-[#dfe5df] bg-white space-y-2 text-xs">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-1.5">
                       <RouteIcon className="h-3.5 w-3.5 text-[#ff6b00]" />
-                      <span className="font-bold font-mono text-[#18201d]">{rt.bus_id || `Route ${idx + 1}`}</span>
+                      <span className="font-bold font-mono text-[#18201d]">{rt.bus_code || `Route ${idx + 1}`}</span>
                     </div>
                     <span className="text-[11px] text-[#2b6e3b] font-semibold">
-                      {rt.total_distance_km ? `${rt.total_distance_km.toFixed(1)} km` : 'Optimal Route'}
+                      {Number.isFinite(rt.total_distance_km) ? `${rt.total_distance_km.toFixed(1)} km` : '—'}
                     </span>
                   </div>
                   <div className="text-[11px] text-[#69716d] flex items-center gap-1">

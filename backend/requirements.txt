@@ -1,7 +1,7 @@
 # BUSify Backend — Pinned Production Dependencies
 # Generated for Python 3.12
-# ============================================================
-# To update: pip-compile requirements.in --generate-hashes
+# Keep requirements.txt and backend/requirements.txt strictly in sync.
+# Test/dev dependencies live in requirements-dev.txt.
 # ============================================================
 
 # ── Web Framework ─────────────────────────────────────────────
@@ -12,8 +12,6 @@ python-multipart==0.0.17      # Required for FastAPI file uploads
 
 # ── Security & Authentication ─────────────────────────────────
 PyJWT==2.9.0                  # JWT token encoding/decoding (HS256)
-passlib[bcrypt]==1.7.4        # Password hashing (for future User model)
-python-jose[cryptography]==3.3.0  # Alternative JWT library (optional)
 
 # ── Settings & Environment ────────────────────────────────────
 pydantic==2.9.2
@@ -21,7 +19,7 @@ pydantic-settings==2.6.0
 
 # ── Database ──────────────────────────────────────────────────
 sqlalchemy==2.0.36
-alembic==1.13.3               # Database migration framework (replaces ALTER TABLE hacks)
+alembic==1.13.3               # Database migration framework (not yet wired)
 # Uncomment for PostgreSQL production:
 # psycopg2-binary==2.9.10
 
@@ -40,7 +38,3 @@ scikit-learn==1.5.2           # Preprocessing and feature engineering
 
 # ── Utilities ─────────────────────────────────────────────────
 python-dateutil==2.9.0        # Flexible date parsing
-
-# ── Testing ───────────────────────────────────────────────────
-pytest>=7.4.0
-httpx>=0.24.0

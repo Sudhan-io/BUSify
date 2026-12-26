@@ -121,6 +121,7 @@ export default function FleetAndDrivers() {
               <Search className="h-3.5 w-3.5 text-[#69716d] absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
+                aria-label="Search buses, drivers, or plates"
                 placeholder="Search bus, driver, plate..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -172,22 +173,22 @@ export default function FleetAndDrivers() {
                 filteredBuses.map((bus) => (
                   <tr key={bus.bus_id}>
                     <td className="font-bold text-[#18201d] font-mono">{bus.bus_id}</td>
-                    <td className="font-mono text-xs text-[#69716d]">{bus.registration_no || 'TN 47 B 2026'}</td>
+                    <td className="font-mono text-xs text-[#69716d]">{bus.registration_no || '—'}</td>
                     <td>
-                      <span className="badge badge-sage text-[11px] font-bold">{bus.seats} Seats</span>
+                      <span className="badge badge-sage text-[11px] font-bold">{bus.seats != null ? `${bus.seats} Seats` : '—'}</span>
                     </td>
-                    <td className="font-semibold text-[#18201d]">{bus.driver_name || 'Assigned Driver'}</td>
+                    <td className="font-semibold text-[#18201d]">{bus.driver_name || '—'}</td>
                     <td className="font-mono text-xs text-[#69716d]">
                       <span className="flex items-center gap-1">
                         <Phone className="h-3 w-3 text-[#2b6e3b]" />
-                        <span>{bus.driver_phone || '+91 90000 00001'}</span>
+                        <span>{bus.driver_phone || '—'}</span>
                       </span>
                     </td>
                     <td className="text-xs text-[#18201d]">
-                      <span className="badge badge-blue text-[10px] mr-1">{bus.default_area_id || 'Zone A'}</span>
-                      <span>{bus.route_name || 'Karudayampalayam & Kovai Road Express'}</span>
+                      <span className="badge badge-blue text-[10px] mr-1">{bus.default_area_id || '—'}</span>
+                      <span>{bus.route_name || '—'}</span>
                     </td>
-                    <td className="text-xs text-[#69716d]">{bus.depot_location || 'VSB Main Campus, Karudayampalayam'}</td>
+                    <td className="text-xs text-[#69716d]">{bus.depot_location || '—'}</td>
                     <td>
                       <span className={`badge ${bus.is_active !== false ? 'badge-sage' : 'badge-coral'} text-[10px]`}>
                         {bus.is_active !== false ? 'Active Dispatch' : 'Maintenance'}
@@ -287,7 +288,7 @@ export default function FleetAndDrivers() {
                     min={15}
                     max={100}
                     value={busFormData.seats}
-                    onChange={(e) => setBusFormData({ ...busFormData, seats: parseInt(e.target.value) || 55 })}
+                    onChange={(e) => setBusFormData({ ...busFormData, seats: e.target.value })}
                     className="w-full px-3 py-2 rounded border border-[#dfe5df] bg-white text-xs focus:border-[#18201d] outline-none"
                   />
                 </div>
@@ -299,11 +300,11 @@ export default function FleetAndDrivers() {
                     onChange={(e) => setBusFormData({ ...busFormData, default_area_id: e.target.value })}
                     className="w-full px-3 py-2 rounded border border-[#dfe5df] bg-white text-xs focus:border-[#18201d] outline-none"
                   >
-                    <option value="AREA_A">Zone A: Karudayampalayam & Kovai Road</option>
-                    <option value="AREA_B">Zone B: Gandhigramam & South Hub</option>
-                    <option value="AREA_C">Zone C: Thanthonimalai & Collectorate</option>
-                    <option value="AREA_D">Zone D: Velur & North Corridor</option>
-                    <option value="AREA_E">Zone E: Paramathi & West Rural</option>
+                    <option value="AREA_A">Zone A</option>
+                    <option value="AREA_B">Zone B</option>
+                    <option value="AREA_C">Zone C</option>
+                    <option value="AREA_D">Zone D</option>
+                    <option value="AREA_E">Zone E</option>
                   </select>
                 </div>
               </div>
@@ -342,7 +343,7 @@ export default function FleetAndDrivers() {
                   type="text"
                   value={busFormData.route_name}
                   onChange={(e) => setBusFormData({ ...busFormData, route_name: e.target.value })}
-                  placeholder="e.g. Karudayampalayam - Kovai Road - Central Bus Stand Express"
+                  placeholder="e.g. Zone A Express Corridor"
                   className="w-full px-3 py-2 rounded border border-[#dfe5df] bg-white text-xs focus:border-[#18201d] outline-none"
                 />
               </div>
@@ -354,7 +355,7 @@ export default function FleetAndDrivers() {
                   type="text"
                   value={busFormData.depot_location}
                   onChange={(e) => setBusFormData({ ...busFormData, depot_location: e.target.value })}
-                  placeholder="e.g. VSB Main Campus Depot, Karudayampalayam"
+                  placeholder="e.g. Main Campus Depot"
                   className="w-full px-3 py-2 rounded border border-[#dfe5df] bg-white text-xs focus:border-[#18201d] outline-none"
                 />
               </div>

@@ -1,9 +1,11 @@
 import axios from 'axios';
 import { getToken, clearSession, setSession } from './auth';
 
-const rawBase = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || 'http://127.0.0.1:8000/api';
+const rawBase = import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_API_URL || '/api';
 const trimmedBase = rawBase.replace(/\/+$/, '');
-const API_BASE_URL = trimmedBase.endsWith('/api') ? trimmedBase : `${trimmedBase}/api`;
+const API_BASE_URL = trimmedBase === '' || trimmedBase === '/api'
+  ? '/api'
+  : (trimmedBase.endsWith('/api') ? trimmedBase : `${trimmedBase}/api`);
 
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
@@ -21,6 +23,11 @@ let unauthorizedHandler = null;
 
 export const onUnauthorized = (handler) => {
   unauthorizedHandler = handler;
+  return () => {
+    if (unauthorizedHandler === handler) {
+      unauthorizedHandler = null;
+    }
+  };
 };
 
 apiClient.interceptors.request.use((config) => {
@@ -87,6 +94,16 @@ export const api = {
     return res.data;
   },
 
+  logout: async () => {
+    try {
+      await apiClient.post('/auth/logout');
+    } catch {
+      // Token may already be expired/revoked; always clear local session.
+    } finally {
+      clearSession();
+    }
+  },
+
   // Health
   getHealth: async () => {
     const res = await apiClient.get('/health');
@@ -108,27 +125,18 @@ export const api = {
     return res.data;
   },
 
-  getDrivers: async (isActive = null, areaId = null, search = null) => {
-    const params = {};
-    if (isActive !== null && isActive !== undefined) params.is_active = isActive;
-    if (areaId && areaId !== 'ALL') params.area_id = areaId;
-    if (search && search.trim()) params.search = search.trim();
-    const res = await apiClient.get('/buses/drivers', { params });
-    return res.data;
-  },
-
   addBus: async (busData) => {
     const res = await apiClient.post('/buses', busData);
     return res.data;
   },
 
   updateBus: async (busId, busData) => {
-    const res = await apiClient.put(`/buses/${busId}`, busData);
+    const res = await apiClient.put(`/buses/${encodeURIComponent(busId)}`, busData);
     return res.data;
   },
 
   deleteBus: async (busId) => {
-    const res = await apiClient.delete(`/buses/${busId}`);
+    const res = await apiClient.delete(`/buses/${encodeURIComponent(busId)}`);
     return res.data;
   },
 
@@ -136,13 +144,6 @@ export const api = {
   getForecast: async (date) => {
     const params = date ? { date } : {};
     const res = await apiClient.get('/forecast', { params });
-    return res.data;
-  },
-
-  // OR-Tools Fleet Allocation
-  getAllocation: async (date) => {
-    const params = date ? { date } : {};
-    const res = await apiClient.get('/allocation', { params });
     return res.data;
   },
 
@@ -154,14 +155,6 @@ export const api = {
     if (campusLng !== null && campusLng !== undefined) params.campus_lng = campusLng;
     if (direction) params.direction = direction;
     const res = await apiClient.get('/routes', { params });
-    return res.data;
-  },
-
-  // Bus Crowding Advisory
-  getCrowding: async (busId, date) => {
-    const params = { bus_id: busId };
-    if (date) params.date = date;
-    const res = await apiClient.get('/crowding', { params });
     return res.data;
   },
 
@@ -194,19 +187,13 @@ export const api = {
     return res.data;
   },
 
-  // Student Registrations & Demand Summary
-  getStudentRegistrations: async (areaId = null, stopId = null, search = null, page = 1, pageSize = 50) => {
+  // Student Registrations
+  getStudentRegistrations: async (areaId = null, stopId = null, search = null, page = 1, pageSize = 50, signal = undefined) => {
     const params = { page, page_size: pageSize };
     if (areaId && areaId !== 'ALL') params.area_id = areaId;
     if (stopId) params.stop_id = stopId;
     if (search && search.trim()) params.search = search.trim();
-    const res = await apiClient.get('/workflow/students/registrations', { params });
-    return res.data;
-  },
-
-  getDemandSummary: async (date = null) => {
-    const params = date ? { date } : {};
-    const res = await apiClient.get('/workflow/demand-summary', { params });
+    const res = await apiClient.get('/workflow/students/registrations', { params, signal });
     return res.data;
   },
 
@@ -256,7 +243,11 @@ export const api = {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
     } else {
-      res = await apiClient.post('/workflow/upload-stops-csv', {}, { params });
+      // Omit body so the backend uses SAMPLE_TEMPLATE_CSV rather than 422 on {}.
+      res = await apiClient.post('/workflow/upload-stops-csv', undefined, {
+        params,
+        headers: { 'Content-Type': undefined },
+      });
     }
     return res.data;
   },
@@ -272,15 +263,11 @@ export const api = {
     document.body.appendChild(link);
     link.click();
     link.parentNode.removeChild(link);
+    window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
     return true;
   },
 
   // Multi-Institution & College Scalability API
-  getDistricts: async () => {
-    const res = await apiClient.get('/institutions/districts');
-    return res.data?.districts || [];
-  },
-
   getInstitutions: async (district = null, search = null) => {
     const params = {};
     if (district && district !== 'All Districts') params.district = district;

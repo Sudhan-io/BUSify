@@ -26,8 +26,6 @@ export default function OfficeOverview() {
     activeScenario,
     broadcastConfirmed,
     setShowCsvModal,
-    benchmarkResult,
-    handleUploadCsv,
   } = useOutletContext();
 
   return (
@@ -60,7 +58,7 @@ export default function OfficeOverview() {
           </div>
           <button
             id="btn-import-stops-hero"
-            onClick={() => { setShowCsvModal(true); if (!benchmarkResult) handleUploadCsv(); }}
+            onClick={() => setShowCsvModal(true)}
             className="coral-button text-xs mt-3 flex items-center justify-center gap-1.5 w-full"
           >
             <Upload className="h-3.5 w-3.5" />

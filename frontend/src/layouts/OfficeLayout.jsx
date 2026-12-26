@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -36,6 +36,18 @@ const OFFICE_NAV_ITEMS = [
   { to: '/office/students', label: 'Students & Demand', icon: Users },
   { to: '/office/reports', label: 'Reports & History', icon: BarChart3 },
 ];
+
+function getNextBusNumber(busesList) {
+  let maxNum = 0;
+  for (const b of busesList || []) {
+    const match = String(b?.bus_id || '').match(/(\d+)$/);
+    if (match) {
+      const n = parseInt(match[1], 10);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return maxNum + 1;
+}
 
 export default function OfficeLayout({
   selectedDate,
@@ -77,20 +89,38 @@ export default function OfficeLayout({
   const [busSuccessMessage, setBusSuccessMessage] = useState(null);
   const [busError, setBusError] = useState(null);
 
+  const timersRef = useRef([]);
+  const scheduleTimer = useCallback((fn, delayMs) => {
+    const id = window.setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== id);
+      fn();
+    }, delayMs);
+    timersRef.current.push(id);
+    return id;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current = [];
+    };
+  }, []);
+
   const [busFormData, setBusFormData] = useState({
     bus_id: '',
     registration_no: '',
-    seats: 55,
+    seats: '55',
     driver_name: '',
-    driver_phone: '+91 90000 00001',
+    driver_phone: '',
     default_area_id: 'AREA_A',
-    depot_location: 'VSB Main Campus Depot, Karudayampalayam',
-    route_name: 'Zone A - Karudayampalayam & Kovai Road Express',
+    depot_location: '',
+    route_name: '',
     is_active: true,
   });
 
   // Load manifest, general dashboard data, and fleet inventory
   useEffect(() => {
+    let cancelled = false;
     async function loadData() {
       setLoading(true);
       setManifestError(null);
@@ -101,24 +131,31 @@ export default function OfficeLayout({
           api.getStops(),
           api.getBuses(),
         ]);
+        if (cancelled) return;
         setManifestData(manifest);
         setForecastData(fc);
         setStopsList(st);
         setBusesList(buses || []);
         setBroadcastConfirmed(false);
       } catch (err) {
+        if (cancelled) return;
         console.error("Failed to load operational manifest:", err);
         setManifestError(describeError(err));
         setManifestData(null);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
     loadData();
+    return () => {
+      cancelled = true;
+    };
   }, [selectedDate, activeScenario]);
 
   // Load routes when selected area, date, active institution, or transit direction changes
   useEffect(() => {
+    if (!selectedArea || selectedArea === 'ALL') return;
+    let cancelled = false;
     async function loadRoutes() {
       try {
         const rt = await api.getRoutes(
@@ -128,12 +165,20 @@ export default function OfficeLayout({
           activeInstitution?.campus_lng,
           transitDirection
         );
-        setRouteData(rt);
+        if (!cancelled) {
+          setRouteData(rt);
+        }
       } catch (err) {
-        console.error("Failed to load routes:", err);
+        if (!cancelled) {
+          console.error("Failed to load routes:", err);
+          setRouteData(null);
+        }
       }
     }
     loadRoutes();
+    return () => {
+      cancelled = true;
+    };
   }, [selectedArea, selectedDate, activeInstitution?.campus_lat, activeInstitution?.campus_lng, transitDirection]);
 
   const handleBroadcast = async () => {
@@ -145,12 +190,13 @@ export default function OfficeLayout({
     setPlanApprovalError(null);
     try {
       const targetDate = selectedDate || new Date().toISOString().split('T')[0];
-      const res = await api.approvePlan(targetDate, activeScenario);
+      const slot = transitDirection === 'EVENING_DROP' ? 'evening' : 'morning';
+      const res = await api.approvePlan(targetDate, activeScenario, slot);
       setBroadcastConfirmed(true);
       setPlanApprovalSuccess(res.message || "Daily dispatch plan approved and persisted to database.");
       const updatedManifest = await api.getOperationalManifest(targetDate, activeScenario);
       setManifestData(updatedManifest);
-      setTimeout(() => setBroadcastConfirmed(false), 8000);
+      scheduleTimer(() => setBroadcastConfirmed(false), 8000);
     } catch (err) {
       console.error("Failed to approve dispatch plan:", err);
       setPlanApprovalError(describeError(err));
@@ -166,6 +212,9 @@ export default function OfficeLayout({
       const res = await api.simulate(7);
       setSimulationResult(res);
     } catch (err) {
+      if (err?.response?.status === 401) {
+        onRequestSignIn?.();
+      }
       setSimulationError(describeError(err));
     } finally {
       setSimulating(false);
@@ -188,6 +237,9 @@ export default function OfficeLayout({
       );
       setBenchmarkResult(res);
     } catch (err) {
+      if (err?.response?.status === 401) {
+        onRequestSignIn?.();
+      }
       setUploadError(describeError(err));
     } finally {
       setUploadLoading(false);
@@ -205,15 +257,17 @@ export default function OfficeLayout({
   const handleOpenAddBus = () => {
     setEditingBus(null);
     setBusError(null);
+    const nextNum = getNextBusNumber(busesList);
+    const campusLabel = activeInstitution?.name || 'Campus';
     setBusFormData({
-      bus_id: `BUS-${String((busesList.length || 0) + 1).padStart(2, '0')}`,
-      registration_no: `TN 47 B ${2000 + (busesList.length || 0) * 12}`,
-      seats: 55,
+      bus_id: `BUS-${String(nextNum).padStart(2, '0')}`,
+      registration_no: '',
+      seats: String(activeInstitution?.bus_capacity ?? 55),
       driver_name: '',
-      driver_phone: '+91 90000 00001',
-      default_area_id: 'AREA_A',
-      depot_location: 'VSB Campus Depot, Karudayampalayam',
-      route_name: 'Zone A - Karudayampalayam & Kovai Road Express',
+      driver_phone: '',
+      default_area_id: selectedArea && selectedArea !== 'ALL' ? selectedArea : 'AREA_A',
+      depot_location: `${campusLabel} Depot`,
+      route_name: '',
       is_active: true,
     });
     setShowBusModal(true);
@@ -225,11 +279,11 @@ export default function OfficeLayout({
     setBusFormData({
       bus_id: bus.bus_id,
       registration_no: bus.registration_no || '',
-      seats: bus.seats || 55,
+      seats: bus.seats != null ? String(bus.seats) : '',
       driver_name: bus.driver_name || '',
-      driver_phone: bus.driver_phone || '+91 90000 00001',
+      driver_phone: bus.driver_phone || '',
       default_area_id: bus.default_area_id || 'AREA_A',
-      depot_location: bus.depot_location || 'VSB Campus Depot, Karudayampalayam',
+      depot_location: bus.depot_location || '',
       route_name: bus.route_name || '',
       is_active: bus.is_active !== false,
     });
@@ -242,20 +296,27 @@ export default function OfficeLayout({
       onRequestSignIn?.();
       return;
     }
+    const parsedSeats = parseInt(String(busFormData.seats).trim(), 10);
+    if (!Number.isFinite(parsedSeats) || parsedSeats < 15 || parsedSeats > 100) {
+      setBusError('Seating capacity must be a whole number between 15 and 100.');
+      return;
+    }
+    const payload = { ...busFormData, seats: parsedSeats };
     setBusSaveLoading(true);
     setBusError(null);
     try {
       if (editingBus) {
-        await api.updateBus(editingBus.bus_id, busFormData);
+        await api.updateBus(editingBus.bus_id, payload);
         setBusSuccessMessage(`Bus ${editingBus.bus_id} details updated.`);
       } else {
-        await api.addBus(busFormData);
-        setBusSuccessMessage(`New bus ${busFormData.bus_id} added to VSB fleet.`);
+        await api.addBus(payload);
+        const instName = activeInstitution?.short_name || activeInstitution?.name || 'campus';
+        setBusSuccessMessage(`New bus ${payload.bus_id} added to ${instName} fleet.`);
       }
       const updated = await api.getBuses();
       setBusesList(updated || []);
       setShowBusModal(false);
-      setTimeout(() => setBusSuccessMessage(null), 4000);
+      scheduleTimer(() => setBusSuccessMessage(null), 4000);
     } catch (err) {
       console.error("Failed to save bus:", err);
       setBusError(describeError(err));
@@ -275,31 +336,30 @@ export default function OfficeLayout({
       await api.deleteBus(busId);
       setBusesList(prev => prev.filter(b => b.bus_id !== busId));
       setBusSuccessMessage(`Bus ${busId} removed from fleet.`);
-      setTimeout(() => setBusSuccessMessage(null), 4000);
+      scheduleTimer(() => setBusSuccessMessage(null), 4000);
     } catch (err) {
       console.error("Failed to delete bus:", err);
       setBusError(describeError(err));
     }
   };
 
-  // Build comparison chart data only when the forecast API supplied demand values.
-  // A manifest alone cannot supply an authoritative demand series for this chart.
+  // Build comparison chart data only when forecast, allocation, and capacity are all present.
   const forecastAreas = forecastData?.areas;
-  const comparisonChartData = Array.isArray(forecastAreas)
+  const busCapacity = manifestData?.bus_capacity;
+  const comparisonChartData = Array.isArray(forecastAreas) && Number.isFinite(busCapacity)
     ? Object.keys(manifestData?.area_allocation || {}).flatMap(areaId => {
-    const baseCount = manifestData?.baseline_allocation?.[areaId] || 10;
-    const optCount = manifestData?.area_allocation?.[areaId] || 10;
-    const cap = manifestData?.bus_capacity || 55;
-    const fc = forecastAreas.find(a => a.area_id === areaId);
-    if (!fc) return [];
-    return {
-      name: areaId.replace('AREA_', 'Zone '),
-      demand: fc.p90_demand,
-      baseline_seats: baseCount * cap,
-      optimized_seats: optCount * cap,
-      buses: optCount,
-    };
-  })
+      const baseCount = manifestData?.baseline_allocation?.[areaId];
+      const optCount = manifestData?.area_allocation?.[areaId];
+      const fc = forecastAreas.find(a => a.area_id === areaId);
+      if (!fc || baseCount == null || optCount == null) return [];
+      return {
+        name: areaId.replace('AREA_', 'Zone '),
+        demand: fc.p90_demand,
+        baseline_seats: baseCount * busCapacity,
+        optimized_seats: optCount * busCapacity,
+        buses: optCount,
+      };
+    })
     : [];
 
   const officeContext = {
@@ -414,7 +474,7 @@ export default function OfficeLayout({
                 <p className="kicker" style={{ margin: 0 }}>ADMIN EXCEL / CSV DATA INGESTION</p>
                 <h3 id="csv-modal-title" className="card-title text-lg font-bold">Import Stops, Boarding Demands & Route Assignments</h3>
                 <p className="text-xs text-[#69716d]">
-                  Upload your college transit spreadsheets directly into {activeInstitution?.name || 'VSB Engineering College'}'s AI routing engine.
+                  Upload your college transit spreadsheets directly into {activeInstitution?.name || 'your campus'}'s AI routing engine.
                 </p>
               </div>
               <button
@@ -434,7 +494,7 @@ export default function OfficeLayout({
                 <span>What is this for & Why should you upload a sheet?</span>
               </div>
               <p className="text-xs text-[#69716d] leading-relaxed">
-                Most engineering colleges maintain bus routes, student boarding counts, and contracted bus lists in Excel. Instead of manually typing each stop, this tool lets you upload your spreadsheet directly. BUSify will automatically calculate optimal route paths to <strong>{activeInstitution?.name || 'VSB Engineering College'} in Karudayampalayam</strong> and benchmark whether your current buses are overloaded or wasting fuel.
+                Most engineering colleges maintain bus routes, student boarding counts, and contracted bus lists in Excel. Instead of manually typing each stop, this tool lets you upload your spreadsheet directly. BUSify will automatically calculate optimal route paths to <strong>{activeInstitution?.name || 'your campus'}{activeInstitution?.city ? ` in ${activeInstitution.city}` : ''}</strong> and benchmark whether your current buses are overloaded or wasting fuel.
               </p>
             </div>
 
@@ -499,7 +559,7 @@ export default function OfficeLayout({
               <div className="p-3 bg-[#eef5ee] rounded-[7px] border border-[#cbe3cb] text-[11px] text-[#2b6e3b] flex items-start gap-2">
                 <Compass className="h-4 w-4 shrink-0 mt-0.5" />
                 <span>
-                  <strong>Don't have GPS coordinates? Leave latitude & longitude completely empty!</strong> BUSify will automatically calculate realistic road coordinates along radial corridors branching directly from {activeInstitution?.name || 'VSB Engineering College'}, Karudayampalayam.
+                  <strong>Don't have GPS coordinates? Leave latitude & longitude completely empty!</strong> BUSify will automatically calculate realistic road coordinates along radial corridors branching directly from {activeInstitution?.name || 'your campus'}.
                 </span>
               </div>
             </div>
@@ -529,7 +589,7 @@ export default function OfficeLayout({
                     className="outline-button text-xs flex items-center gap-1.5"
                   >
                     <Play className="h-3.5 w-3.5 text-[#2b6e3b]" />
-                    <span>Load 13-Stop Karudayampalayam Sample</span>
+                    <span>Load Sample Stop Dataset</span>
                   </button>
                 </div>
 

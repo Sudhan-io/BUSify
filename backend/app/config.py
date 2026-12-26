@@ -99,31 +99,67 @@ class Settings(BaseSettings):
     def validate_production_security(self):
         env = (self.ENVIRONMENT or "development").strip().lower()
         if env == "production":
+            placeholder_markers = ("replace_with_", "changeme", "dev_")
+
+            def _has_placeholder(val: str) -> bool:
+                lower = (val or "").lower()
+                return any(m in lower for m in placeholder_markers)
+
             # 1. Require strong JWT_SECRET
             insecure_secrets = {"dev_secret", "secret", "change_this", "your_secret_key_here", "busify_secret_key"}
-            if not self.JWT_SECRET or len(self.JWT_SECRET) < 32 or self.JWT_SECRET.lower() in insecure_secrets:
-                raise ValueError("In production, JWT_SECRET must be set and contain at least 32 characters of high-entropy data.")
+            if (
+                not self.JWT_SECRET
+                or len(self.JWT_SECRET) < 32
+                or self.JWT_SECRET.lower() in insecure_secrets
+                or _has_placeholder(self.JWT_SECRET)
+            ):
+                raise ValueError(
+                    "In production, JWT_SECRET must be set, non-placeholder, and contain at least 32 characters of high-entropy data."
+                )
 
-            # 2. Require PostgreSQL or MySQL (no SQLite in production)
+            # 2. Require strong STUDENT_HASH_SALT
+            if (
+                not self.STUDENT_HASH_SALT
+                or len(self.STUDENT_HASH_SALT) < 32
+                or self.STUDENT_HASH_SALT.lower() in insecure_secrets
+                or _has_placeholder(self.STUDENT_HASH_SALT)
+            ):
+                raise ValueError(
+                    "In production, STUDENT_HASH_SALT must be set, non-placeholder, and contain at least 32 characters."
+                )
+
+            # 3. Require PostgreSQL or MySQL (no SQLite in production)
             if self.DATABASE_URL.lower().startswith("sqlite"):
                 raise ValueError("In production, DATABASE_URL must not use SQLite. Use PostgreSQL (e.g. postgresql://...) or MySQL.")
 
-            # 3. Disallow wildcard CORS
+            # 4. Disallow wildcard CORS
             if "*" in self.cors_origins_list or self.CORS_ALLOWED_ORIGINS.strip() == "*":
                 raise ValueError("In production, CORS_ALLOWED_ORIGINS must not allow '*' wildcard.")
 
-            # 4. Require strong admin passwords
+            # 5. Require strong non-placeholder admin/officer passwords
             insecure_passwords = {"admin", "password", "123456", "admin123", "transport123"}
-            if len(self.ADMIN_PASSWORD) < 8 or self.ADMIN_PASSWORD.lower() in insecure_passwords:
-                raise ValueError("In production, ADMIN_PASSWORD must be at least 8 characters and not a trivial default.")
-            if len(self.TRANSPORT_OFFICER_PASSWORD) < 8 or self.TRANSPORT_OFFICER_PASSWORD.lower() in insecure_passwords:
-                raise ValueError("In practical production, TRANSPORT_OFFICER_PASSWORD must be at least 8 characters and not a trivial default.")
+            if (
+                len(self.ADMIN_PASSWORD) < 8
+                or self.ADMIN_PASSWORD.lower() in insecure_passwords
+                or _has_placeholder(self.ADMIN_PASSWORD)
+            ):
+                raise ValueError("In production, ADMIN_PASSWORD must be at least 8 characters and not a trivial default or placeholder.")
+            if (
+                len(self.TRANSPORT_OFFICER_PASSWORD) < 8
+                or self.TRANSPORT_OFFICER_PASSWORD.lower() in insecure_passwords
+                or _has_placeholder(self.TRANSPORT_OFFICER_PASSWORD)
+            ):
+                raise ValueError("In production, TRANSPORT_OFFICER_PASSWORD must be at least 8 characters and not a trivial default or placeholder.")
+
+            # 6. Reject plaintext public OSRM demo server in production
+            if self.OSRM_BASE_URL.strip().lower().startswith("http://router.project-osrm.org"):
+                raise ValueError("In production, OSRM_BASE_URL must not use the plaintext public router.project-osrm.org demo server.")
         return self
 
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",
-        "extra": "allow",
+        "extra": "ignore",
     }
 
 

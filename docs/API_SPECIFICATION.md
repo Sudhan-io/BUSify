@@ -5,6 +5,7 @@ This document details the complete REST API interface exposed by the BUSify back
 ---
 
 ## Interactive Documentation
+*(Available in `development` / `testing`; automatically disabled when `ENVIRONMENT=production`.)*
 - **Swagger UI:** `http://localhost:8000/docs`
 - **ReDoc:** `http://localhost:8000/redoc`
 - **OpenAPI Schema:** `http://localhost:8000/openapi.json`
@@ -12,6 +13,8 @@ This document details the complete REST API interface exposed by the BUSify back
 ---
 
 ## 1. System Metadata & Health
+
+This API exposes **33 operations across 27 paths**.
 
 ### `GET /`
 Returns system operational metadata.
@@ -27,17 +30,14 @@ Returns system operational metadata.
 ```
 
 ### `GET /api/health`
-Verifies backend runtime health, database connectivity, and fleet parameters.
+Minimal liveness and database connectivity probe (avoids exposing internal config or fleet details).
 * **Response `200 OK`**:
 ```json
-{
-  "status": "HEALTHY",
-  "database_connected": true,
-  "total_fleet_size": 50,
-  "bus_capacity": 55,
-  "target_arrival_time": "08:30",
-  "college_hub": "Central Engineering College Transit Hub"
-}
+{ "status": "ok" }
+```
+* **Response `503 Service Unavailable`** (database unreachable):
+```json
+{ "status": "error" }
 ```
 
 ---
@@ -61,7 +61,7 @@ Lists all designated campus bus stops with geographic coordinates and zone group
 ```
 
 ### `GET /api/buses`
-Lists the college-owned vehicle fleet specifications.
+Lists the college-owned vehicle fleet specifications. **`driver_phone` is masked (`******XXXX`) unless a valid `require_admin` Bearer token is supplied.**
 * **Response `200 OK`**:
 ```json
 [
@@ -72,6 +72,50 @@ Lists the college-owned vehicle fleet specifications.
     "is_active": true
   }
 ]
+```
+
+### `POST /api/buses`
+Registers a new bus and assigned driver. **Requires auth (`require_admin`).**
+
+### `PUT /api/buses/{bus_id}`
+Updates bus capacity, active flag, driver, or route metadata. **Requires auth (`require_admin`).**
+
+### `DELETE /api/buses/{bus_id}`
+Decommissions/removes a bus from the active fleet. **Requires auth (`require_admin`).**
+
+### `GET /api/buses/drivers`
+Lists the complete roster of active bus drivers with assigned vehicles and unmasked contact phone numbers. **Requires auth (`require_admin`).**
+
+### `POST /api/stops`
+Creates a new transit stop. **Requires auth (`require_admin`).**
+
+### `PUT /api/stops/{stop_id}`
+Updates an existing transit stop name, coordinates, zone, or sequence order. **Requires auth (`require_admin`).**
+
+### `DELETE /api/stops/{stop_id}`
+Removes a transit stop (`409 Conflict` if referenced by registrations or demand observations). **Requires auth (`require_admin`).**
+
+---
+
+## 2b. Authentication
+
+### `POST /api/auth/token`
+Exchanges transport officer or admin credentials (form-encoded `OAuth2PasswordRequestForm`: `username`, `password`) for an HS256 JWT bearer token containing `jti`, `iss`, `aud`, `iat`, `exp`, and `sub`. Rate-limited in-app (`10/60s` per IP → `429`) and at Nginx (`10r/m`, burst `5`). Uses constant-time UTF-8 comparison (non-ASCII passwords return `401`).
+* **Response `200 OK`**:
+```json
+{
+  "access_token": "<jwt>",
+  "token_type": "bearer",
+  "role": "transport_officer",
+  "expires_in_minutes": 480
+}
+```
+
+### `POST /api/auth/logout`
+Revokes the caller's current JWT `jti` immediately in the bounded in-memory revocation store (subsequent calls with that token return `401`). **Requires auth (`require_auth`).**
+* **Response `200 OK`**:
+```json
+{ "status": "logged_out" }
 ```
 
 ---
@@ -234,7 +278,7 @@ Returns real-time and predicted congestion indicators for a specific transit veh
 ## 7. Backtesting Simulator
 
 ### `POST /api/simulate`
-Replays real historical days to benchmark static status quo vs. BUSify demand-aware allocation.
+Replays real historical days to benchmark static status quo vs. BUSify demand-aware allocation. **Requires auth (`require_admin`).** Guarded by concurrency lock (`429`) and Nginx rate limiting (`6r/m`, burst `3`). Returns `404` on `NO_DATA`, `422` on `ERROR`, and `503` on OSRM `RuntimeError`.
 * **Request Body:**
 ```json
 { "sample_days": 7 }
@@ -263,7 +307,7 @@ Replays real historical days to benchmark static status quo vs. BUSify demand-aw
 ## 8. College & Student Operational Workflows
 
 ### `GET /api/workflow/operational-manifest`
-Generates the actionable Transport Office Fleet Dispatch Manifest.
+Generates the actionable Transport Office Fleet Dispatch Manifest (or returns persisted approved routes when matching `(date, slot, scenario)`). **`driver_phone` is masked (`******XXXX`) unless an authenticated admin/officer Bearer token is supplied.**
 * **Query Parameters:**
   - `date` *(string, optional)*: Target operational date (`YYYY-MM-DD`).
   - `scenario` *(string, optional)*: Academic timetable scenario (`REGULAR`, `EXAM_DAY`, `PLACEMENT_DRIVE`, `MONSOON_RAIN`).
@@ -298,7 +342,7 @@ Generates the actionable Transport Office Fleet Dispatch Manifest.
 ```
 
 ### `GET /api/workflow/student-profile`
-Retrieves verified student commuter transit profile, digital boarding pass, guaranteed seat number, and emergency driver contact.
+Retrieves verified student commuter transit profile, digital boarding pass, guaranteed seat number, and driver contact for a valid `DEMO_STUDENT_ROSTER` roll. **`driver_phone` is masked (`******XXXX`) unless an authenticated admin/officer Bearer token is supplied.**
 * **Query Parameters:**
   - `roll_no` *(string, required)*: Student university roll number (e.g. `21CS104`, `22ME045`).
   - `date` *(string, optional)*: Travel date (`YYYY-MM-DD`).
@@ -328,7 +372,7 @@ Retrieves verified student commuter transit profile, digital boarding pass, guar
 ```
 
 ### `POST /api/workflow/student-opt-out`
-Real-time student attendance action toggling whether the student is commuting on today's morning bus.
+Real-time student attendance action toggling whether the student is commuting on today's morning bus. **Requires Bearer auth when `ENVIRONMENT=production`; open in `development`/`testing` for demo flow.**
 * **Request Body:**
 ```json
 {
@@ -348,14 +392,17 @@ Real-time student attendance action toggling whether the student is commuting on
 
 ---
 
-## 7. Institutions & Multi-Campus Scalability
+## 9. Institutions & Multi-Campus Scalability
 
 ### `GET /api/institutions`
 Lists all registered college and university campuses.
 * **Response `200 OK`**: Array of registered institutions.
 
+### `GET /api/institutions/districts`
+Lists supported administrative districts and pre-configured campus presets.
+
 ### `POST /api/institutions`
-Registers a new campus depot. Requires Transport Officer authentication bearer token.
+Registers a new campus depot (`201 Created`; `409 Conflict` on duplicate `campus_code`). **Requires auth (`require_super_admin` — `role == "admin"` only; `transport_officer` receives `403`).**
 * **Request Body:**
 ```json
 {
@@ -370,17 +417,26 @@ Registers a new campus depot. Requires Transport Officer authentication bearer t
 ```
 
 ### `GET /api/institutions/active`
-Returns the currently active institution anchoring transit planning.
+Returns the currently active institution anchoring transit planning (`404` when empty).
 
 ### `POST /api/institutions/active`
-Switches the globally active campus. Requires Transport Officer authentication bearer token.
+Atomically switches the globally active campus. **Requires auth (`require_super_admin` — `role == "admin"` only; `transport_officer` receives `403`).**
 
 ---
 
-## 8. Dispatch Plan Approval & Workflow Persistence
+## 10. Dispatch Plan Approval, Student Directory & CSV Ingestion
+
+### `GET /api/workflow/demand-summary`
+Returns aggregated zone/corridor demand metrics used by the planning workflow UI.
+
+### `GET /api/workflow/students`
+Returns the commuter student directory entries used by the Student Portal lookup. **Requires auth (`require_admin`).**
+
+### `GET /api/workflow/students/registrations`
+Returns anonymized stop-level student registration mappings. **Requires auth (`require_admin`).**
 
 ### `POST /api/workflow/plan/approve`
-Approves and persists the daily dispatch plan atomically to the `plans` table. Requires Transport Officer authentication.
+Approves and persists the daily dispatch plan atomically to the `plans` table (`409 Conflict` if `(date, slot)` is already approved unless `force_override=true`). **Requires auth (`require_admin`).**
 * **Request Body:**
 ```json
 {
@@ -403,5 +459,8 @@ Approves and persists the daily dispatch plan atomically to the `plans` table. R
 ### `GET /api/workflow/plan/status`
 Checks whether an approved dispatch plan is persisted in the database for the given date and scenario.
 
-### `GET /api/buses/drivers`
-Lists the complete roster of active bus drivers with assigned vehicles and emergency phone contacts.
+### `GET /api/workflow/template-csv`
+Downloads a sample CSV template for bulk stop and boarding-count ingestion.
+
+### `POST /api/workflow/upload-stops-csv`
+Ingests stops and boarding counts (multipart file upload or JSON `csv_text`, capped at 5 MB) with radial geocoding and benchmark comparison. **Requires auth (`require_admin`).**

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
+import time
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -24,9 +26,9 @@ from backend.app.config import settings
 
 logger = logging.getLogger(__name__)
 
-# The matrix is derived from a small, bounded coordinate set, so a generous cap
-# is safe and prevents unbounded cache growth in long-lived workers.
+# Bounded, TTL-expiring cache for live OSRM distance/duration matrices.
 MATRIX_CACHE_MAX_ENTRIES = 64
+MATRIX_CACHE_TTL_SECONDS = 600.0
 
 
 def _build_osrm_session() -> requests.Session:
@@ -71,7 +73,20 @@ class DistanceMatrixService:
     """
 
     def __init__(self):
-        self._cache: dict = {}
+        self._cache: dict[tuple, tuple[float, tuple[list[list[int]], list[list[int]]]]] = {}
+        self._lock = threading.Lock()
+
+    def _get_cached(self, cache_key: tuple) -> tuple[list[list[int]], list[list[int]]] | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache.get(cache_key)
+            if entry is None:
+                return None
+            expires_at, matrices = entry
+            if now >= expires_at:
+                self._cache.pop(cache_key, None)
+                return None
+            return matrices
 
     def get_matrices(self, coordinates: list[tuple[float, float]]) -> tuple[list[list[int]], list[list[int]]]:
         """
@@ -87,24 +102,50 @@ class DistanceMatrixService:
 
         # Round to 5dp (~1.1 m) so trivially different float tails share a cache entry.
         cache_key = tuple((round(lat, 5), round(lon, 5)) for lat, lon in coordinates)
-        cached = self._cache.get(cache_key)
+        cached = self._get_cached(cache_key)
         if cached is not None:
             return cached
 
         matrices = self._fetch_osrm_matrices(coordinates, cache_key)
-        if matrices is None:
-            matrices = self._haversine_matrices(coordinates)
-            if not settings.ENABLE_OFFLINE_HAVERSINE_FALLBACK:
-                raise RuntimeError(
-                    f"OSRM distance matrix unavailable for {n} coordinates and "
-                    f"ENABLE_OFFLINE_HAVERSINE_FALLBACK is False. Check that the "
-                    f"OSRM container is running at {settings.OSRM_BASE_URL}."
-                )
+        if matrices is not None:
+            self._store(cache_key, matrices)
+            return matrices
 
-        self._store(cache_key, matrices)
-        return matrices
+        if not settings.ENABLE_OFFLINE_HAVERSINE_FALLBACK:
+            raise RuntimeError(
+                f"OSRM distance matrix unavailable for {n} coordinates and "
+                f"ENABLE_OFFLINE_HAVERSINE_FALLBACK is False. Check that the "
+                f"OSRM container is running at {settings.OSRM_BASE_URL}."
+            )
+
+        # Do not cache fallback matrices so live OSRM recovery takes effect immediately.
+        return self._haversine_matrices(coordinates)
 
     # ── OSRM path ───────────────────────────────────────────────────────────
+    def _parse_matrix(self, raw_matrix: object, n: int, label: str) -> list[list[int]] | None:
+        if not isinstance(raw_matrix, list) or len(raw_matrix) != n:
+            logger.error("OSRM /table %s has unexpected shape (expected %d rows).", label, n)
+            return None
+        parsed: list[list[int]] = []
+        for r_idx, row in enumerate(raw_matrix):
+            if not isinstance(row, list) or len(row) != n:
+                logger.error("OSRM /table %s row %d has unexpected length.", label, r_idx)
+                return None
+            parsed_row: list[int] = []
+            for c_idx, val in enumerate(row):
+                if val is None or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
+                    logger.error(
+                        "OSRM /table %s contains invalid entry at (%d, %d): %r.",
+                        label,
+                        r_idx,
+                        c_idx,
+                        val,
+                    )
+                    return None
+                parsed_row.append(int(val))
+            parsed.append(parsed_row)
+        return parsed
+
     def _fetch_osrm_matrices(
         self,
         coordinates: list[tuple[float, float]],
@@ -115,6 +156,7 @@ class DistanceMatrixService:
         caller can apply the configured fallback policy — the failure reason is
         logged here rather than swallowed.
         """
+        n = len(coordinates)
         coords_str = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in coordinates)
         url = (
             f"{settings.OSRM_BASE_URL}/table/v1/driving/{coords_str}"
@@ -128,19 +170,21 @@ class DistanceMatrixService:
             resp.raise_for_status()
             data = resp.json()
             if "distances" in data and "durations" in data:
-                dist_matrix = [[int(d) for d in row] for row in data["distances"]]
-                dur_matrix = [[int(t) for t in row] for row in data["durations"]]
-                return dist_matrix, dur_matrix
+                dist_matrix = self._parse_matrix(data["distances"], n, "distances")
+                dur_matrix = self._parse_matrix(data["durations"], n, "durations")
+                if dist_matrix is not None and dur_matrix is not None:
+                    return dist_matrix, dur_matrix
+                return None
             logger.error(
                 "OSRM /table response missing distances/durations for %d nodes (code=%s).",
-                len(coordinates),
+                n,
                 data.get("code"),
             )
         except requests.exceptions.Timeout:
             logger.error(
                 "OSRM /table timed out after %.1fs for %d nodes.",
                 settings.OSRM_REQUEST_TIMEOUT_SECONDS,
-                len(coordinates),
+                n,
             )
         except requests.exceptions.ConnectionError:
             logger.error(
@@ -194,10 +238,14 @@ class DistanceMatrixService:
 
     # ── cache ───────────────────────────────────────────────────────────────
     def _store(self, cache_key: tuple, matrices: tuple) -> None:
-        if len(self._cache) >= MATRIX_CACHE_MAX_ENTRIES:
-            # dict preserves insertion order; evict the oldest entry.
-            self._cache.pop(next(iter(self._cache)), None)
-        self._cache[cache_key] = matrices
+        expires_at = time.monotonic() + MATRIX_CACHE_TTL_SECONDS
+        with self._lock:
+            if len(self._cache) >= MATRIX_CACHE_MAX_ENTRIES:
+                # dict preserves insertion order; evict the oldest entry.
+                oldest_key = next(iter(self._cache), None)
+                if oldest_key is not None:
+                    self._cache.pop(oldest_key, None)
+            self._cache[cache_key] = (expires_at, matrices)
 
 
 matrix_service = DistanceMatrixService()

@@ -86,7 +86,8 @@ def test_optimizer_resilience_over_constrained():
     impossible_coverage = {"AREA_A": 5, "AREA_B": 5, "AREA_C": 5}
 
     result = allocator.solve(demands, min_coverage=impossible_coverage)
-    assert result["status"] in ["OPTIMAL", "FEASIBLE", "FALLBACK_PROPORTIONAL"]
+    assert result["status"] in ["OPTIMAL", "FEASIBLE", "FEASIBLE_RELAXED", "FALLBACK_PROPORTIONAL"]
+    assert result["min_coverage_relaxed"] is True
     assert result["total_buses_allocated"] <= 10
     assert sum(result["allocation"].values()) <= 10
 

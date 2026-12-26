@@ -13,13 +13,11 @@ def test_api_root_endpoint():
     assert "version" in data
 
 def test_api_health_check():
-    """Validates system health and database connectivity."""
+    """Validates minimal operational health probe."""
     response = client.get("/api/health")
     assert response.status_code == 200
     data = response.json()
-    assert data["status"] == "HEALTHY"
-    assert data["database_connected"] is True
-    assert data["total_fleet_size"] == 50
+    assert data == {"status": "ok"}
 
 def test_api_get_stops():
     """Validates the transit stops listing endpoint."""
@@ -58,7 +56,7 @@ def test_api_get_allocation():
 
 def test_api_get_routes():
     """Validates Capacitated VRP route generation for an area."""
-    response = client.get("/api/routes?area_id=AREA_A")
+    response = client.get("/api/routes?area_id=AREA_A&date=2026-10-15")
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "SUCCESS"
@@ -78,9 +76,9 @@ def test_api_get_crowding():
     assert "utilization_pct" in data
     assert "advisory_message" in data
 
-def test_api_simulate():
+def test_api_simulate(admin_headers):
     """Validates backtesting simulation endpoint."""
-    response = client.post("/api/simulate", json={"sample_days": 3})
+    response = client.post("/api/simulate", json={"sample_days": 3}, headers=admin_headers)
     assert response.status_code == 200
     data = response.json()
     assert data["status"] == "SUCCESS"
@@ -88,9 +86,9 @@ def test_api_simulate():
     assert "daily_records" in data
 
 def test_api_error_handling_invalid_area():
-    """Validates that requests with an invalid area ID return 400 Bad Request."""
+    """Validates that requests with an invalid area ID return 422 Unprocessable Content."""
     response = client.get("/api/routes?area_id=INVALID_ZONE_99")
-    assert response.status_code == 400
+    assert response.status_code == 422
     assert "detail" in response.json()
 
 def test_api_error_handling_nonexistent_bus():

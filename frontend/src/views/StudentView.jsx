@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import LeafletMap from '../components/LeafletMap';
 import StatusBadge from '../components/StatusBadge';
 import {
@@ -15,23 +15,16 @@ import {
   ChevronUp
 } from 'lucide-react';
 import api from '../services/api';
-import { describeError } from '../services/auth';
+import { describeError, isAuthenticated, hasAdminRole } from '../services/auth';
 import usePageTitle from '../hooks/usePageTitle';
 import { CANONICAL_CAMPUS_COORDINATES } from '../constants/institution';
 
-const SAMPLE_STUDENTS_FALLBACK = [
-  { roll_no: '21CS104', name: 'K. Vignesh', department: 'CSE - Final Year' },
-  { roll_no: '22ME045', name: 'S. Aravind', department: 'Mechanical - 3rd Year' },
-  { roll_no: '23EC089', name: 'R. Priya', department: 'ECE - 2nd Year' },
-  { roll_no: '24IT012', name: 'M. Sneha', department: 'IT - 1st Year' },
-];
-
 export default function StudentView({ selectedDate, activeInstitution, onSelectInstitution, institutionsList }) {
   usePageTitle('Student Commuter');
-  const [studentRoll, setStudentRoll] = useState('21CS104');
-  const [inputRoll, setInputRoll] = useState('21CS104');
+  const [studentRoll, setStudentRoll] = useState('');
+  const [inputRoll, setInputRoll] = useState('');
   const [studentProfile, setStudentProfile] = useState(null);
-  const [sampleStudents, setSampleStudents] = useState(SAMPLE_STUDENTS_FALLBACK);
+  const [sampleStudents, setSampleStudents] = useState([]);
   const [showDemoRoster, setShowDemoRoster] = useState(false);
   const [routeInfo, setRouteInfo] = useState(null);
   const [planStatus, setPlanStatus] = useState(null);
@@ -42,29 +35,52 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
   const [toggling, setToggling] = useState(false);
   const [optOutError, setOptOutError] = useState(null);
   const [activeStudentTab, setActiveStudentTab] = useState('ALL');
+  const optOutTimerRef = useRef(null);
 
-  // Load student profile, plan status, stops, and roster
   useEffect(() => {
+    return () => {
+      if (optOutTimerRef.current) {
+        window.clearTimeout(optOutTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Load public stops, plan status, and (when permitted) optional demo roster
+  useEffect(() => {
+    let cancelled = false;
+    async function loadPublicData() {
+      const canReadRoster = isAuthenticated() && hasAdminRole();
+      const [stRes, pStatusRes, rosterRes] = await Promise.allSettled([
+        api.getStops(),
+        api.getPlanStatus(selectedDate),
+        canReadRoster ? api.getStudents() : Promise.resolve(null),
+      ]);
+      if (cancelled) return;
+      if (stRes.status === 'fulfilled') setStops(stRes.value || []);
+      if (pStatusRes.status === 'fulfilled') setPlanStatus(pStatusRes.value);
+      // Gracefully ignore 401/403 when roster enumeration is gated behind admin auth
+      if (rosterRes.status === 'fulfilled' && Array.isArray(rosterRes.value)) {
+        setSampleStudents(rosterRes.value);
+      } else {
+        setSampleStudents([]);
+      }
+    }
+    loadPublicData();
+    return () => { cancelled = true; };
+  }, [selectedDate]);
+
+  // Load student profile only after a roll number is submitted
+  useEffect(() => {
+    if (!studentRoll) return;
     let cancelled = false;
     async function loadProfile() {
       setLoading(true);
       setProfileError(null);
       try {
-        const [prof, st, roster, pStatus] = await Promise.all([
-          api.getStudentProfile(studentRoll, selectedDate),
-          api.getStops(),
-          api.getStudents(),
-          api.getPlanStatus(selectedDate).catch(() => null),
-        ]);
+        const prof = await api.getStudentProfile(studentRoll, selectedDate);
         if (cancelled) return;
         setStudentProfile(prof);
-        setStops(st || []);
-        if (Array.isArray(roster) && roster.length) {
-          setSampleStudents(roster);
-        }
-        setPlanStatus(pStatus);
 
-        // Fetch routes for assigned transit area
         if (prof?.assigned_stop?.area_id) {
           const rt = await api.getRoutes(
             prof.assigned_stop.area_id,
@@ -73,11 +89,14 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
             activeInstitution?.campus_lng
           );
           if (!cancelled) setRouteInfo(rt);
+        } else {
+          setRouteInfo(null);
         }
       } catch (err) {
         if (cancelled) return;
         setProfileError(describeError(err));
         setStudentProfile(null);
+        setRouteInfo(null);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -96,7 +115,7 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
 
   // Handle opt-out toggle (taking leave vs traveling)
   const handleToggleAttendance = async () => {
-    if (!studentProfile) return;
+    if (!studentProfile || !studentRoll) return;
     setToggling(true);
     setOptOutError(null);
     const newStatus = !studentProfile.traveling_today;
@@ -109,7 +128,8 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
           ? `Seat re-confirmed for ${studentRoll}. Your morning reservation is active.`
           : `Absence recorded for ${studentRoll}. Seat released to peers to prevent overcrowding.`
       );
-      setTimeout(() => setOptOutMessage(null), 6000);
+      if (optOutTimerRef.current) window.clearTimeout(optOutTimerRef.current);
+      optOutTimerRef.current = window.setTimeout(() => setOptOutMessage(null), 6000);
     } catch (err) {
       setOptOutError(describeError(err));
     } finally {
@@ -149,7 +169,7 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
             <p className="kicker" style={{ margin: 0 }}>WORKFLOW STEP 1: VERIFIED COMMUTER ACCESS</p>
             <h3 className="card-title text-base font-bold">Commuter Transit Identity</h3>
           </div>
-          <span className="text-xs text-[#69716d]">SHA-256 Salted Anonymized Profile</span>
+          <span className="text-xs text-[#69716d]">HMAC-SHA256 Anonymized Profile</span>
         </div>
 
         <form onSubmit={handleRollSubmit} className="flex flex-wrap items-center gap-2 pt-1">
@@ -167,7 +187,7 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
           <button
             type="submit"
             disabled={loading || !inputRoll.trim()}
-            className="btn-primary py-2 px-4 text-xs font-semibold shrink-0"
+            className="coral-button py-2 px-4 text-xs font-semibold shrink-0 disabled:opacity-50"
           >
             {loading ? 'Verifying...' : 'Access My Pass'}
           </button>
@@ -182,41 +202,43 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
           )}
         </form>
 
-        {/* Evaluation Roster Accordion (allows evaluator testing without public user enumeration) */}
-        <div className="pt-2 border-t border-[#edf1ed] text-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-[#69716d] text-[11px]">Testing or evaluator environment?</span>
-            <button
-              type="button"
-              onClick={() => setShowDemoRoster(!showDemoRoster)}
-              className="text-[11px] font-semibold text-[#1f5f84] hover:underline flex items-center gap-1"
-            >
-              <span>{showDemoRoster ? 'Hide Demo Commuter Roster' : 'View Demo Commuters (Evaluation)'}</span>
-              {showDemoRoster ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-            </button>
-          </div>
-          {showDemoRoster && (
-            <div className="flex flex-wrap items-center gap-2 pt-2">
-              {sampleStudents.map(s => (
-                <button
-                  key={s.roll_no}
-                  type="button"
-                  onClick={() => {
-                    setInputRoll(s.roll_no);
-                    setStudentRoll(s.roll_no);
-                  }}
-                  className={`px-2.5 py-1 rounded-[6px] text-[11px] font-semibold border transition-all ${
-                    studentRoll === s.roll_no
-                      ? 'bg-[#18201d] text-white border-[#18201d]'
-                      : 'bg-[#f7f8f5] text-[#18201d] border-[#dfe5df] hover:border-[#18201d]'
-                  }`}
-                >
-                  <span className="font-mono">{s.roll_no}</span> &bull; <span>{s.name} ({s.department.split(' ')[0]})</span>
-                </button>
-              ))}
+        {/* Optional Evaluation Roster Accordion (only shown when backend permits roster read) */}
+        {sampleStudents.length > 0 && (
+          <div className="pt-2 border-t border-[#edf1ed] text-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-[#69716d] text-[11px]">Signed in with roster access?</span>
+              <button
+                type="button"
+                onClick={() => setShowDemoRoster(!showDemoRoster)}
+                className="text-[11px] font-semibold text-[#1f5f84] hover:underline flex items-center gap-1"
+              >
+                <span>{showDemoRoster ? 'Hide Commuter Roster' : 'Quick-Select Commuter'}</span>
+                {showDemoRoster ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+              </button>
             </div>
-          )}
-        </div>
+            {showDemoRoster && (
+              <div className="flex flex-wrap items-center gap-2 pt-2">
+                {sampleStudents.map(s => (
+                  <button
+                    key={s.roll_no}
+                    type="button"
+                    onClick={() => {
+                      setInputRoll(s.roll_no);
+                      setStudentRoll(s.roll_no);
+                    }}
+                    className={`px-2.5 py-1 rounded-[6px] text-[11px] font-semibold border transition-all ${
+                      studentRoll === s.roll_no
+                        ? 'bg-[#18201d] text-white border-[#18201d]'
+                        : 'bg-[#f7f8f5] text-[#18201d] border-[#dfe5df] hover:border-[#18201d]'
+                    }`}
+                  >
+                    <span className="font-mono">{s.roll_no}</span> &bull; <span>{s.name}{s.department ? ` (${s.department.split(' ')[0]})` : ''}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Notification Banner when seat is released or confirmed */}
@@ -290,12 +312,15 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
           <button
             type="button"
             onClick={() => {
-              setInputRoll('21CS104');
-              setStudentRoll('21CS104');
+              setProfileError(null);
+              setStudentProfile(null);
+              setRouteInfo(null);
+              setStudentRoll('');
+              setInputRoll('');
             }}
             className="text-[11px] font-bold underline hover:no-underline text-[#c0392b]"
           >
-            Reset to Demo Commuter
+            Clear
           </button>
         </div>
       )}
@@ -318,10 +343,10 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
             <div>
               <p className="kicker" style={{ margin: 0 }}>DIGITAL BOARDING PASS</p>
               <h4 className="card-title text-xl font-bold">
-                {studentProfile?.assigned_bus_code || (loading ? 'Loading...' : 'Unavailable')}
+                {studentProfile?.assigned_bus_code || (loading ? 'Loading...' : (studentRoll ? 'Unavailable' : 'Enter Roll No. Above'))}
               </h4>
               <p className="text-xs text-[#69716d]">
-                Roll No: <span className="font-mono font-bold text-[#18201d]">{studentRoll}</span>
+                Roll No: <span className="font-mono font-bold text-[#18201d]">{studentRoll || '—'}</span>
                 {studentProfile?.student_hash && (
                   <> &bull; Pass ID: <span className="font-mono">{studentProfile.student_hash}</span></>
                 )}
@@ -337,7 +362,7 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
                   ? 'bg-[#eef5ee] text-[#2b6e3b]'
                   : 'bg-[#fff8f0] text-[#ff6b00]'
               }`}>
-                {studentProfile?.is_approved_dispatch ? 'Official Dispatch Plan' : 'Provisional Schedule'}
+                {studentProfile?.is_approved_dispatch ? 'Official Dispatch Plan' : (studentProfile ? 'Provisional Schedule' : 'Awaiting Lookup')}
               </span>
             </div>
           </div>
@@ -359,7 +384,7 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
                 {loading
                   ? 'Checking seating status...'
                   : !studentProfile
-                  ? 'Unavailable'
+                  ? '—'
                   : studentProfile.traveling_today
                   ? 'Confirmed • No Standing'
                   : 'Seat Released • On Leave'}
@@ -371,7 +396,7 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
                 {loading ? '—' : (studentProfile?.pickup_time ?? '—')}
               </div>
               <span className="text-[10px] text-[#69716d] block">
-                Target Hub Arrival: {studentProfile?.campus_arrival || '08:30 AM'} (Be at stop 5 min early)
+                Target Hub Arrival: {studentProfile?.campus_arrival || '—'} (Be at stop 5 min early)
               </span>
             </div>
           </div>
@@ -413,7 +438,15 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
             <div className="flex items-center justify-between text-xs">
               <span className="font-semibold text-[#18201d]">Expected Bus Occupancy</span>
               <span className="font-bold text-[#18201d]">
-                {loading ? '—' : (studentProfile?.occupancy_pct != null ? `${studentProfile.occupancy_pct}% Full (55 Seats)` : 'Unavailable')}
+                {loading
+                  ? '—'
+                  : studentProfile?.occupancy_pct != null
+                  ? `${studentProfile.occupancy_pct}% Full${
+                      (studentProfile?.bus_capacity ?? routeInfo?.routes?.[0]?.capacity) != null
+                        ? ` (${studentProfile?.bus_capacity ?? routeInfo?.routes?.[0]?.capacity} Seats)`
+                        : ''
+                    }`
+                  : '—'}
               </span>
             </div>
             <div className="w-full bg-[#dfe5df] rounded-full h-2 overflow-hidden">
@@ -475,16 +508,18 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
                 Scheduled morning path from {assignedStop?.name || 'Assigned Stop'} to {activeInstitution?.name || 'Campus Transit Hub'}.
               </p>
             </div>
-            <span className="badge badge-sage text-xs">Target Campus Arrival: 08:30 AM</span>
+            <span className="badge badge-sage text-xs">
+              Target Campus Arrival: {studentProfile?.campus_arrival || '—'}
+            </span>
           </div>
 
           <div className="h-[380px] w-full rounded-[9px] overflow-hidden border border-[#dfe5df]">
             <LeafletMap
-              stops={stops.filter(s => s.area_id === assignedStop?.area_id)}
+              stops={assignedStop?.area_id ? stops.filter(s => s.area_id === assignedStop.area_id) : stops}
               activeRoutes={routeInfo?.routes || []}
               selectedStop={assignedStop}
               campusCenter={[activeInstitution?.campus_lat ?? CANONICAL_CAMPUS_COORDINATES.lat, activeInstitution?.campus_lng ?? CANONICAL_CAMPUS_COORDINATES.lng]}
-              campusName={activeInstitution?.name || 'VSB Engineering College Transit Hub'}
+              campusName={activeInstitution?.name || 'Campus Transit Hub'}
               activeInstitution={activeInstitution}
               onSelectInstitution={onSelectInstitution}
               institutionsList={institutionsList}
@@ -505,7 +540,7 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
                 const isDepot = step.node_type === 'depot_departure' || step.node_type === 'depot_arrival';
                 return (
                   <div
-                    key={idx}
+                    key={`${step.stop_id || step.name || 'node'}-${step.node_type || idx}`}
                     className={`p-2.5 rounded-[7px] border text-xs flex items-center justify-between ${
                       isSelected
                         ? 'bg-[#18201d] text-white border-[#18201d] shadow-xs'
@@ -545,11 +580,11 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
               <p className="kicker" style={{ margin: 0 }}>OPERATIONAL TRAVEL TIMETABLE</p>
               <h3 className="card-title text-base font-bold">Daily Transit Schedule</h3>
               <p className="text-xs text-[#69716d]">
-                Official timetable for {selectedDate || 'today'}. Backward-scheduled from fixed 08:30 AM arrival.
+                Official timetable for {selectedDate || 'today'}. Times shown reflect live schedule data from the API.
               </p>
             </div>
             <span className="badge badge-blue text-xs font-mono">
-              Academic Scenario: {planStatus?.scenario || 'REGULAR'}
+              Academic Scenario: {planStatus?.scenario || '—'}
             </span>
           </div>
 
@@ -565,24 +600,24 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
               <div className="space-y-2 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="text-[#69716d]">First Depot Departure</span>
-                  <strong className="font-mono text-[#18201d]">07:00 AM – 07:15 AM</strong>
+                  <strong className="font-mono text-[#18201d]">
+                    {routeInfo?.routes?.[0]?.itinerary?.[0]?.arrival_time || routeInfo?.routes?.[0]?.itinerary?.[0]?.time || '—'}
+                  </strong>
                 </div>
                 <div className="flex items-center justify-between bg-white p-2 rounded border border-[#dfe5df]">
                   <div>
                     <span className="text-[#69716d] block text-[10px]">Your Stop Boarding</span>
-                    <strong className="text-[#18201d]">{assignedStop?.name || 'Assigned Stop'}</strong>
+                    <strong className="text-[#18201d]">{assignedStop?.name || '—'}</strong>
                   </div>
                   <strong className="font-mono text-sm text-[#ff6b00]">
-                    {studentProfile?.pickup_time || '07:45 AM'}
+                    {studentProfile?.pickup_time || '—'}
                   </strong>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-[#69716d]">Campus Hub Gate Arrival</span>
-                  <strong className="font-mono text-[#2b6e3b]">08:30 AM Sharp</strong>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[#69716d]">First Academic Period</span>
-                  <strong className="font-mono text-[#18201d]">08:45 AM</strong>
+                  <strong className="font-mono text-[#2b6e3b]">
+                    {studentProfile?.campus_arrival || '—'}
+                  </strong>
                 </div>
               </div>
             </div>
@@ -597,23 +632,19 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
               </div>
               <div className="space-y-2 text-xs">
                 <div className="flex items-center justify-between">
-                  <span className="text-[#69716d]">College Campus Dismissal</span>
-                  <strong className="font-mono text-[#18201d]">04:20 PM</strong>
+                  <span className="text-[#69716d]">Bus Bay Departure</span>
+                  <strong className="font-mono text-[#1f5f84]">{studentProfile?.evening_departure || '—'}</strong>
                 </div>
                 <div className="flex items-center justify-between bg-white p-2 rounded border border-[#dfe5df]">
                   <div>
-                    <span className="text-[#69716d] block text-[10px]">Bus Bay Departure</span>
-                    <strong className="text-[#18201d]">All Outbound Corridors</strong>
+                    <span className="text-[#69716d] block text-[10px]">Drop-off at Your Stop</span>
+                    <strong className="text-[#18201d]">{assignedStop?.name || '—'}</strong>
                   </div>
-                  <strong className="font-mono text-sm text-[#1f5f84]">04:30 PM</strong>
+                  <strong className="font-mono text-sm text-[#18201d]">{studentProfile?.evening_dropoff || '—'}</strong>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-[#69716d]">Drop-off at Your Stop</span>
-                  <strong className="font-mono text-[#18201d]">~05:05 PM – 05:25 PM</strong>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-[#69716d]">Corridor Outer Terminal</span>
-                  <strong className="font-mono text-[#18201d]">05:45 PM</strong>
+                  <span className="text-[#69716d]">Evening Plan Status</span>
+                  <strong className="font-mono text-[#18201d]">{planStatus?.evening_status || '—'}</strong>
                 </div>
               </div>
             </div>
@@ -622,7 +653,7 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
           <div className="p-3 bg-[#eef5ee] rounded-[7px] border border-[#c3dec3] text-xs text-[#2b6e3b] flex items-center gap-2">
             <Check className="h-4 w-4 shrink-0" />
             <span>
-              All schedules are statically planned and verified against road travel times to strictly eliminate commuter lateness.
+              Evening timings appear once published by the Transport Office. Switch to the My Route tab to inspect live stop-by-stop morning sequence timings.
             </span>
           </div>
         </div>
@@ -639,34 +670,44 @@ export default function StudentView({ selectedDate, activeInstitution, onSelectI
                 Live transit operations oversight, dispatch readiness, and transport helpdesk.
               </p>
             </div>
-            <StatusBadge status={planStatus?.status === 'APPROVED' ? 'OPERATIONAL' : 'OPTIMAL'} />
+            <StatusBadge status={planStatus?.status === 'APPROVED' ? 'OPERATIONAL' : (planStatus ? 'UNKNOWN' : 'CHECKING')} />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div className="p-3 rounded-[8px] border border-[#dfe5df] bg-[#f7f8f5] space-y-1">
               <span className="text-[10px] font-bold uppercase text-[#69716d] block">Daily Dispatch Plan</span>
               <strong className={`text-sm block ${planStatus?.status === 'APPROVED' ? 'text-[#2b6e3b]' : 'text-[#ff6b00]'}`}>
-                {planStatus?.status === 'APPROVED' ? 'Approved & Locked' : 'Draft • Pending Approval'}
+                {planStatus?.status === 'APPROVED' ? 'Approved & Locked' : (planStatus ? 'Draft • Pending Approval' : '—')}
               </strong>
               <span className="text-[10px] text-[#69716d] block">
-                {planStatus?.total_routes ? `${planStatus.total_routes} routes dispatched` : 'Routine fleet dispatch'}
+                {planStatus?.total_routes != null ? `${planStatus.total_routes} routes dispatched` : '—'}
               </span>
             </div>
 
             <div className="p-3 rounded-[8px] border border-[#dfe5df] bg-[#f7f8f5] space-y-1">
               <span className="text-[10px] font-bold uppercase text-[#69716d] block">Your Daily Preference</span>
-              <strong className={`text-sm block ${studentProfile?.traveling_today ? 'text-[#2b6e3b]' : 'text-[#c0392b]'}`}>
-                {studentProfile?.traveling_today ? 'Traveling Today' : 'Absence Recorded'}
+              <strong className={`text-sm block ${
+                !studentProfile ? 'text-[#69716d]' : studentProfile.traveling_today ? 'text-[#2b6e3b]' : 'text-[#c0392b]'
+              }`}>
+                {!studentProfile ? '—' : studentProfile.traveling_today ? 'Traveling Today' : 'Absence Recorded'}
               </strong>
               <span className="text-[10px] text-[#69716d] block">
-                {studentProfile?.traveling_today ? 'Seat reserved for morning route' : 'Seat freed for corridor peers'}
+                {!studentProfile
+                  ? 'Look up your roll number above'
+                  : studentProfile.traveling_today
+                  ? 'Seat reserved for morning route'
+                  : 'Seat freed for corridor peers'}
               </span>
             </div>
 
             <div className="p-3 rounded-[8px] border border-[#dfe5df] bg-[#f7f8f5] space-y-1">
               <span className="text-[10px] font-bold uppercase text-[#69716d] block">Emergency Transit Desk</span>
-              <strong className="text-sm block text-[#18201d] font-mono">+91 94433 12345</strong>
-              <span className="text-[10px] text-[#69716d] block">College Transport Control Room</span>
+              <strong className="text-sm block text-[#18201d] font-mono">
+                {activeInstitution?.support_phone || activeInstitution?.contact_phone || '—'}
+              </strong>
+              <span className="text-[10px] text-[#69716d] block">
+                {activeInstitution?.name ? `${activeInstitution.name} Transport Office` : 'College Transport Control Room'}
+              </span>
             </div>
           </div>
         </div>

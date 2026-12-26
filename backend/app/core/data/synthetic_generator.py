@@ -1,9 +1,8 @@
 import os
-import json
 import random
 from datetime import datetime, timedelta
-import pandas as pd
 import numpy as np
+from sqlalchemy import func
 
 from backend.app.config import settings
 from backend.app.database import engine, Base, SessionLocal
@@ -13,10 +12,6 @@ from backend.app.models.registration import Registration
 from backend.app.models.calendar import Calendar
 from backend.app.models.demand import DemandObservation
 from backend.app.core.data.anonymizer import hash_student_id
-
-# Seed for deterministic reproducibility
-random.seed(42)
-np.random.seed(42)
 
 # College Depot Coordinate
 DEPOT_LAT = settings.COLLEGE_DEPOT_LAT
@@ -150,10 +145,12 @@ def seed_buses(db):
     db.commit()
     return buses
 
-def seed_registrations(db):
+def seed_registrations(db, rng: np.random.Generator | None = None):
     """Generates 2,200 anonymized student registrations if not already present."""
     if db.query(Registration).count() > 0:
         return db.query(Registration).all()
+    if rng is None:
+        rng = np.random.default_rng(42)
     registrations = []
     all_stops = []
     stop_weights = []
@@ -167,7 +164,7 @@ def seed_registrations(db):
     # Normalize weights
     stop_weights = np.array(stop_weights) / np.sum(stop_weights)
 
-    assigned_stops = np.random.choice(all_stops, size=TOTAL_STUDENTS, p=stop_weights)
+    assigned_stops = rng.choice(all_stops, size=TOTAL_STUDENTS, p=stop_weights)
 
     for i in range(1, TOTAL_STUDENTS + 1):
         raw_student_id = f"2023-CS-{i:04d}" if i <= 1000 else f"2024-EC-{i:04d}"
@@ -183,23 +180,26 @@ def seed_registrations(db):
     db.commit()
     return registrations
 
-def seed_calendar_and_demand(db, days_back=90, days_forward=14):
+def seed_calendar_and_demand(db, days_back=90, days_forward=14, rng: np.random.Generator | None = None):
     """
     Generates academic calendar dates and historical observed ridership
     modeling weekday patterns, exam surges, and random weather/attendance fluctuations.
     """
     if db.query(Calendar).count() > 0:
         return db.query(Calendar).count(), db.query(DemandObservation).count()
+    if rng is None:
+        rng = np.random.default_rng(42)
     today = datetime.now().date()
     start_date = today - timedelta(days=days_back)
     end_date = today + timedelta(days=days_forward)
 
-    # Query registration counts per stop
-    reg_df = pd.read_sql(
-        "SELECT stop_id, COUNT(*) as reg_count FROM registrations GROUP BY stop_id",
-        con=engine
+    # Query registration counts per stop via the passed session
+    reg_rows = (
+        db.query(Registration.stop_id, func.count(Registration.reg_id))
+        .group_by(Registration.stop_id)
+        .all()
     )
-    reg_dict = dict(zip(reg_df["stop_id"], reg_df["reg_count"]))
+    reg_dict = {stop_id: count for stop_id, count in reg_rows}
 
     current_d = start_date
     calendar_entries = []
@@ -238,22 +238,22 @@ def seed_calendar_and_demand(db, days_back=90, days_forward=14):
         if current_d <= today and not is_holiday:
             # Determine base attendance rate
             if is_exam:
-                base_rate = np.random.uniform(0.93, 0.98)  # Exam surge
+                base_rate = float(rng.uniform(0.93, 0.98))  # Exam surge
             elif dow == 0:  # Monday peak
-                base_rate = np.random.uniform(0.85, 0.92)
+                base_rate = float(rng.uniform(0.85, 0.92))
             elif dow == 4:  # Friday slight drop
-                base_rate = np.random.uniform(0.72, 0.80)
+                base_rate = float(rng.uniform(0.72, 0.80))
             else:
-                base_rate = np.random.uniform(0.78, 0.86)
+                base_rate = float(rng.uniform(0.78, 0.86))
 
             for stop_id, registered in reg_dict.items():
                 # Add stop-level noise
-                stop_noise = np.random.normal(0, 0.05)
-                rate = np.clip(base_rate + stop_noise, 0.40, 1.0)
+                stop_noise = float(rng.normal(0, 0.05))
+                rate = float(np.clip(base_rate + stop_noise, 0.40, 1.0))
                 actual_riders = int(round(registered * rate))
 
                 # Inject occasional localized crowding surge in Area B or Area D
-                if "ST-B" in stop_id and np.random.rand() < 0.15:
+                if "ST-B" in stop_id and float(rng.random()) < 0.15:
                     actual_riders = min(registered, int(actual_riders * 1.25))
 
                 demand_entries.append(
@@ -275,6 +275,7 @@ def seed_calendar_and_demand(db, days_back=90, days_forward=14):
 
 def run_synthetic_seed():
     """Main execution function to bootstrap the database."""
+    rng = np.random.default_rng(42)
     print("Initializing database tables...")
     initialize_database()
 
@@ -289,11 +290,11 @@ def run_synthetic_seed():
         print(f"-> Created {len(buses)} buses.")
 
         print("Seeding student registrations...")
-        regs = seed_registrations(db)
+        regs = seed_registrations(db, rng=rng)
         print(f"-> Created {len(regs)} anonymized student registrations.")
 
         print("Seeding academic calendar and historical demand observations...")
-        num_cal, num_dem = seed_calendar_and_demand(db)
+        num_cal, num_dem = seed_calendar_and_demand(db, rng=rng)
         print(f"-> Created {num_cal} calendar days and {num_dem} demand records.")
 
         from backend.app.models.institution import seed_default_institutions

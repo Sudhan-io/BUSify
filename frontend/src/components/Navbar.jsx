@@ -1,11 +1,9 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { LayoutDashboard, UserCheck, Calendar, Building2, ChevronDown, Plus, X, MapPin } from 'lucide-react';
 import { statusColor, statusLabel } from '../constants/status';
 
 export default function Navbar({
-  activeRole: _activeRole,
-  setActiveRole,
   selectedDate,
   setSelectedDate,
   backendStatus,
@@ -24,6 +22,7 @@ export default function Navbar({
 
   const [showCampusMenu, setShowCampusMenu] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
+  const campusMenuRef = useRef(null);
 
   // New College Form State
   const [formData, setFormData] = useState({
@@ -37,9 +36,29 @@ export default function Navbar({
   });
   const [formError, setFormError] = useState(null);
 
+  // Close campus dropdown on outside click or Escape
+  useEffect(() => {
+    if (!showCampusMenu) return;
+    const handleOutsideClick = (e) => {
+      if (campusMenuRef.current && !campusMenuRef.current.contains(e.target)) {
+        setShowCampusMenu(false);
+      }
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setShowCampusMenu(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showCampusMenu]);
+
   // Parses an integer field, returning undefined when invalid so the backend
-  // applies its own documented default. The previous `|| 8` silently forced a
-  // fleet of 8 buses regardless of the backend's default of 45.
+  // applies its own documented default.
   const toIntOrUndefined = (value) => {
     const parsed = parseInt(value, 10);
     return Number.isFinite(parsed) ? parsed : undefined;
@@ -53,7 +72,7 @@ export default function Navbar({
     }
     const lat = parseFloat(formData.campus_lat);
     const lng = parseFloat(formData.campus_lng);
-    if (isNaN(lat) || isNaN(lng)) {
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
       setFormError('Valid Latitude and Longitude coordinates are required.');
       return;
     }
@@ -62,7 +81,7 @@ export default function Navbar({
       if (onCreateInstitution) {
         // Field names here are translated to the API contract
         // (campus_code / total_fleet_size / default_capacity) in services/api.js.
-        await onCreateInstitution({
+        const created = await onCreateInstitution({
           name: formData.name.trim(),
           short_name: formData.short_name.trim() || formData.name.substring(0, 8),
           city: formData.city.trim() || 'Tamil Nadu',
@@ -71,6 +90,10 @@ export default function Navbar({
           fleet_size: toIntOrUndefined(formData.fleet_size),
           bus_capacity: toIntOrUndefined(formData.bus_capacity),
         });
+        if (!created) {
+          setFormError('Please sign in as a transport officer to register a campus.');
+          return;
+        }
       }
       setShowAddModal(false);
       setShowCampusMenu(false);
@@ -112,7 +135,7 @@ export default function Navbar({
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showAddModal, setShowAddModal, setFormError]);
+  }, [showAddModal]);
 
   return (
     <>
@@ -128,24 +151,29 @@ export default function Navbar({
           </Link>
 
           {/* Scalable Multi-College Switcher Dropdown */}
-          <div className="relative">
+          <div className="relative" ref={campusMenuRef}>
             <button
               type="button"
               id="btn-campus-switcher"
-              onClick={() => setShowCampusMenu(!showCampusMenu)}
+              aria-expanded={showCampusMenu}
+              aria-haspopup="menu"
+              onClick={() => setShowCampusMenu((prev) => !prev)}
               className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-[7px] border border-[#dfe5df] bg-white text-xs font-semibold text-[#18201d] hover:border-[#18201d] transition-all"
               title="Switch or Register Institution"
             >
               <Building2 className="h-3.5 w-3.5 text-[#ff6b00]" />
               <span className="max-w-[140px] truncate">
-                {activeInstitution?.short_name || activeInstitution?.name || 'VSB Karur'}
+                {activeInstitution?.short_name || activeInstitution?.name || 'Select Campus'}
               </span>
               <ChevronDown className="h-3 w-3 text-[#69716d]" />
             </button>
 
             {/* Dropdown Menu */}
             {showCampusMenu && (
-              <div className="absolute left-0 top-full mt-1.5 w-72 bg-white rounded-[9px] border border-[#dfe5df] shadow-xl z-[2000] p-2 space-y-1 animate-fade-in text-xs">
+              <div
+                role="menu"
+                className="absolute left-0 top-full mt-1.5 w-72 bg-white rounded-[9px] border border-[#dfe5df] shadow-xl z-[2000] p-2 space-y-1 animate-fade-in text-xs"
+              >
                 <div className="px-2 py-1 border-b border-[#edf1ed] flex items-center justify-between text-[#69716d]">
                   <span className="font-bold text-[10px] uppercase tracking-wider">Active Campus</span>
                   <span className="text-[10px]">{institutionsList.length} Registered</span>
@@ -158,6 +186,7 @@ export default function Navbar({
                       <button
                         key={inst.id}
                         type="button"
+                        role="menuitem"
                         onClick={() => {
                           if (onSelectInstitution) onSelectInstitution(inst);
                           setShowCampusMenu(false);
@@ -172,9 +201,9 @@ export default function Navbar({
                           <div className="font-semibold text-xs leading-tight">{inst.name}</div>
                           <div className={`text-[10px] flex items-center gap-1.5 mt-0.5 ${isActive ? 'text-white/70' : 'text-[#69716d]'}`}>
                             <MapPin className="h-2.5 w-2.5" />
-                            <span>{inst.city}</span>
+                            <span>{inst.city || '—'}</span>
                             <span>&bull;</span>
-                            <span>{inst.fleet_size || 8} Buses</span>
+                            <span>{inst.fleet_size != null ? `${inst.fleet_size} Buses` : '— Buses'}</span>
                           </div>
                         </div>
                         {isActive && (
@@ -196,7 +225,7 @@ export default function Navbar({
                     className="w-full p-2 rounded-[6px] border border-dashed border-[#18201d] text-[#18201d] hover:bg-[#f7f8f5] flex items-center justify-center gap-1.5 font-semibold text-xs transition-colors"
                   >
                     <Plus className="h-3.5 w-3.5 text-[#ff6b00]" />
-                    <span>+ Register New College / Campus</span>
+                    <span>Register New College / Campus</span>
                   </button>
                 </div>
               </div>
@@ -208,10 +237,7 @@ export default function Navbar({
         <div className="role-tabs">
           <button
             type="button"
-            onClick={() => {
-              setActiveRole?.('office');
-              navigate('/office/overview');
-            }}
+            onClick={() => navigate('/office/overview')}
             className={`role-tab ${isOffice ? 'active' : ''}`}
           >
             <LayoutDashboard className="h-3.5 w-3.5" />
@@ -219,10 +245,7 @@ export default function Navbar({
           </button>
           <button
             type="button"
-            onClick={() => {
-              setActiveRole?.('student');
-              navigate('/student');
-            }}
+            onClick={() => navigate('/student')}
             className={`role-tab ${isStudent ? 'active' : ''}`}
           >
             <UserCheck className="h-3.5 w-3.5" />
@@ -231,12 +254,13 @@ export default function Navbar({
         </div>
 
         {/* Controls & API Status */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
           {/* Date Selector */}
           <div className="flex items-center gap-2 bg-white px-3 py-1.5 rounded-[7px] border border-[#dfe5df] text-xs text-[#18201d]">
             <Calendar className="h-3.5 w-3.5 text-[#69716d]" />
             <input
               type="date"
+              aria-label="Operating date"
               value={selectedDate}
               onChange={(e) => setSelectedDate(e.target.value)}
               className="bg-transparent text-[#18201d] focus:outline-none cursor-pointer font-medium"

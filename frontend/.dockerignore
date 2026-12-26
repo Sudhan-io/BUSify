@@ -1,0 +1,20 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Dependencies & build output (prevent host node_modules overwriting Linux install)
+node_modules/
+dist/
+
+# Databases, VCS, reports & logs
+*.db
+*.db-shm
+*.db-wal
+.git
+*.docx
+*.pdf
+report_gen/
+__pycache__/
+.pytest_cache/
+*.log

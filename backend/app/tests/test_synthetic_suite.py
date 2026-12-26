@@ -111,7 +111,7 @@ class TestSyntheticRoutingScenarios:
         solver = CapacitatedVRPSolver(bus_capacity=scenario["bus_capacity"])
 
         # Directly verify preprocessor
-        processed = solver._preprocess_stops(scenario["stops"], num_buses=scenario["num_buses"])
+        processed = solver._preprocess_stops(scenario["stops"], split_threshold=scenario["bus_capacity"])
         for p in processed:
             assert p["p90_riders"] <= exp["max_single_pickup_load"]
 

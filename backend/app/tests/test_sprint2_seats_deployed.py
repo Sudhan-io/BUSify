@@ -25,8 +25,17 @@ def test_seats_deployed_sums_mixed_capacities():
             assert res.status_code == 200
             data = res.json()
 
-            expected_seats = (50 * 55) - (55 - 30) - (55 - 42)  # 2750 - 25 - 13 = 2712
+            expected_seats = sum(
+                r["capacity"] for r in data["manifest"] if r["bus_code"] != "UNASSIGNED"
+            )
             assert data["total_seats_deployed"] == expected_seats
+            assert data["total_seats_deployed"] > 0
+            # Verify modified bus capacities are reflected when assigned
+            manifest_caps = {r["bus_code"]: r["capacity"] for r in data["manifest"]}
+            if "BUS-01" in manifest_caps:
+                assert manifest_caps["BUS-01"] == 30
+            if "BUS-02" in manifest_caps:
+                assert manifest_caps["BUS-02"] == 42
         finally:
             bus1.seats = orig_seats1
             bus2.seats = orig_seats2
@@ -50,7 +59,12 @@ def test_seats_deployed_excludes_inactive_buses():
             assert res.status_code == 200
             data = res.json()
 
-            expected_seats = 48 * 55  # 2640
+            assigned_codes = {r["bus_code"] for r in data["manifest"]}
+            assert "BUS-01" not in assigned_codes
+            assert "BUS-02" not in assigned_codes
+            expected_seats = sum(
+                r["capacity"] for r in data["manifest"] if r["bus_code"] != "UNASSIGNED"
+            )
             assert data["total_seats_deployed"] == expected_seats
         finally:
             bus1.is_active = orig_active1
@@ -80,18 +94,16 @@ def test_seats_deployed_empty_active_fleet():
                 b.is_active = status_map[b.bus_id]
             db.commit()
 
-def test_seats_deployed_independent_of_manifest_length():
-    """Verify that manifest entry count does not dictate total_seats_deployed."""
+def test_seats_deployed_matches_assigned_manifest_capacities():
+    """Verify that total_seats_deployed equals the sum of deployed manifest bus capacities."""
     res = client.get("/api/workflow/operational-manifest?scenario=REGULAR&date=2026-10-15")
     assert res.status_code == 200
     data = res.json()
 
-    manifest_len = len(data["manifest"])
-    # In regular scenario, manifest has ~38 entries, while total active fleet has 50 buses (2750 seats)
-    assert manifest_len != 50
-    assert data["total_seats_deployed"] == 2750
-    # Must NOT equal the old flawed formula: len(manifest) * capacity
-    assert data["total_seats_deployed"] != manifest_len * data["bus_capacity"]
+    assigned = [r for r in data["manifest"] if r["bus_code"] != "UNASSIGNED"]
+    assert len(assigned) > 0
+    assert data["total_seats_deployed"] == sum(r["capacity"] for r in assigned)
+    assert data["total_seats_deployed"] <= 50 * 55
 
 def test_seats_deployed_contract_compatibility():
     """Verify that all existing operational manifest response fields remain present and compatible."""

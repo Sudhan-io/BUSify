@@ -137,11 +137,13 @@ function calculateDistanceKm(lat1, lon1, lat2, lon2) {
   return (R * c).toFixed(1);
 }
 
+// Coordinate validity helper — Leaflet throws on NaN/Infinity/null coords.
+const isValidCoord = (lat, lon) =>
+  typeof lat === 'number' && typeof lon === 'number' && Number.isFinite(lat) && Number.isFinite(lon);
+
 // Map controller for animated pans, fits, corridor focuses, and resets
-function MapController({ campusCenter, selectedStop, stops, autoFitTrigger, resetTrigger, focusedZone, isFullscreen }) {
+function MapController({ campusLat, campusLng, selectedStop, stops, autoFitTrigger, resetTrigger, focusedZone, isFullscreen }) {
   const map = useMap();
-  const campusLat = campusCenter?.[0];
-  const campusLng = campusCenter?.[1];
 
   // Invalidate map size when fullscreen toggles
   useEffect(() => {
@@ -151,47 +153,50 @@ function MapController({ campusCenter, selectedStop, stops, autoFitTrigger, rese
     return () => clearTimeout(timer);
   }, [isFullscreen, map]);
 
-  // Re-center map when campusCenter changes
+  // Re-center map only when numeric campus coordinates change
   useEffect(() => {
-    if (campusLat !== undefined && campusLng !== undefined && !isNaN(campusLat) && !isNaN(campusLng)) {
+    if (isValidCoord(campusLat, campusLng)) {
       map.flyTo([campusLat, campusLng], 12, { duration: 1.0 });
     }
   }, [campusLat, campusLng, map]);
 
   // Fly to selected stop smoothly when changed
+  const selLat = selectedStop?.lat;
+  const selLon = selectedStop?.lon;
   useEffect(() => {
-    if (selectedStop && selectedStop.lat && selectedStop.lon) {
-      map.flyTo([selectedStop.lat, selectedStop.lon], 14, { duration: 1.0 });
+    if (isValidCoord(selLat, selLon)) {
+      map.flyTo([selLat, selLon], 14, { duration: 1.0 });
     }
-  }, [selectedStop, map]);
+  }, [selLat, selLon, map]);
 
-  // Fit bounds to all stops when triggered
+  // Fit bounds to all valid stops when triggered
   useEffect(() => {
-    if (autoFitTrigger && stops && stops.length > 0) {
-      const bounds = L.latLngBounds(stops.map(s => [s.lat, s.lon]));
-      if (campusCenter) bounds.extend(campusCenter);
+    if (!autoFitTrigger) return;
+    const validStops = (stops || []).filter(s => isValidCoord(s.lat, s.lon));
+    if (validStops.length > 0) {
+      const bounds = L.latLngBounds(validStops.map(s => [s.lat, s.lon]));
+      if (isValidCoord(campusLat, campusLng)) bounds.extend([campusLat, campusLng]);
       map.fitBounds(bounds, { padding: [50, 50], duration: 1.0 });
     }
-  }, [autoFitTrigger, stops, campusCenter, map]);
+  }, [autoFitTrigger, stops, campusLat, campusLng, map]);
 
   // Focus on specific corridor zone
   useEffect(() => {
-    if (focusedZone && stops && stops.length > 0) {
-      const zoneStops = stops.filter(s => s.area_id === focusedZone);
-      if (zoneStops.length > 0) {
-        const bounds = L.latLngBounds(zoneStops.map(s => [s.lat, s.lon]));
-        if (campusCenter) bounds.extend(campusCenter);
-        map.fitBounds(bounds, { padding: [60, 60], duration: 1.0 });
-      }
+    if (!focusedZone) return;
+    const zoneStops = (stops || []).filter(s => s.area_id === focusedZone && isValidCoord(s.lat, s.lon));
+    if (zoneStops.length > 0) {
+      const bounds = L.latLngBounds(zoneStops.map(s => [s.lat, s.lon]));
+      if (isValidCoord(campusLat, campusLng)) bounds.extend([campusLat, campusLng]);
+      map.fitBounds(bounds, { padding: [60, 60], duration: 1.0 });
     }
-  }, [focusedZone, stops, campusCenter, map]);
+  }, [focusedZone, stops, campusLat, campusLng, map]);
 
   // Reset to campus center
   useEffect(() => {
-    if (resetTrigger && campusCenter) {
-      map.flyTo(campusCenter, 12, { duration: 1.0 });
+    if (resetTrigger && isValidCoord(campusLat, campusLng)) {
+      map.flyTo([campusLat, campusLng], 12, { duration: 1.0 });
     }
-  }, [resetTrigger, campusCenter, map]);
+  }, [resetTrigger, campusLat, campusLng, map]);
 
   return null;
 }
@@ -202,7 +207,7 @@ export default function LeafletMap({
   selectedStop = null,
   onSelectStop = null,
   campusCenter = DEFAULT_COLLEGE_CENTER,
-  campusName = 'VSB Engineering College Transit Hub',
+  campusName = 'Campus Transit Hub',
   activeInstitution = null,
   onSelectInstitution = null,
   institutionsList = [],
@@ -217,10 +222,14 @@ export default function LeafletMap({
   const [showRoutes, setShowRoutes] = useState(true);
   const [showCatchment, setShowCatchment] = useState(false); // 500m walking radius
   const [selectedTileLayer, setSelectedTileLayer] = useState('standard');
+  const [tileError, setTileError] = useState(false);
   const [fitCounter, setFitCounter] = useState(0);
   const [resetCounter, setResetCounter] = useState(0);
   const [focusedZone, setFocusedZone] = useState(null);
   const [osrmFetchedGeometries, setOsrmFetchedGeometries] = useState({});
+  const fetchedOsrmRef = useRef(new Set());
+  const failedOsrmRef = useRef(new Set());
+  const inFlightOsrmRef = useRef(new Set());
 
   // District & College Search States
   const [searchQuery, setSearchQuery] = useState('');
@@ -250,15 +259,16 @@ export default function LeafletMap({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isFullscreen]);
 
+  const rawInstLat = activeInstitution?.campus_lat;
+  const rawInstLng = activeInstitution?.campus_lng;
+  const rawPropLat = campusCenter?.[0];
+  const rawPropLng = campusCenter?.[1];
+
   const effectiveCenter = useMemo(() => {
-    if (activeInstitution?.campus_lat && activeInstitution?.campus_lng) {
-      return [activeInstitution.campus_lat, activeInstitution.campus_lng];
-    }
-    if (campusCenter && campusCenter.length === 2 && !isNaN(campusCenter[0]) && !isNaN(campusCenter[1])) {
-      return campusCenter;
-    }
+    if (isValidCoord(rawInstLat, rawInstLng)) return [rawInstLat, rawInstLng];
+    if (isValidCoord(rawPropLat, rawPropLng)) return [rawPropLat, rawPropLng];
     return DEFAULT_COLLEGE_CENTER;
-  }, [activeInstitution, campusCenter]);
+  }, [rawInstLat, rawInstLng, rawPropLat, rawPropLng]);
 
   const effectiveCampusName = activeInstitution?.name || campusName || 'Campus Transit Hub';
 
@@ -286,50 +296,102 @@ export default function LeafletMap({
     });
   }, [institutionsList, selectedDistrict, searchQuery]);
 
-  // Client-side fallback: fetch OSRM road coordinates if road_geometry is missing on imported routes
+  // Client-side fallback: fetch OSRM road coordinates if road_geometry is missing.
+  // Uses AbortController + timeout + failure cache so failed requests never loop.
   useEffect(() => {
     if (!activeRoutes || activeRoutes.length === 0) return;
+    const controllers = [];
+    let cancelled = false;
 
-    activeRoutes.forEach(async (r, idx) => {
-      const routeId = r.bus_code || `route-${idx}`;
+    activeRoutes.forEach((r, idx) => {
+      const steps = (r.itinerary || []).filter(s => isValidCoord(s.lat, s.lon));
       if (r.road_geometry && r.road_geometry.length > 0) return;
-      if (osrmFetchedGeometries[routeId]) return;
-
-      const steps = (r.itinerary || []).filter(s => s.lat && s.lon);
       if (steps.length < 2) return;
 
+      const routeId = r.bus_code || `route-${idx}`;
       const coordPairs = steps.map(s => `${s.lon},${s.lat}`).join(';');
-      try {
-        const url = `https://router.project-osrm.org/route/v1/driving/${coordPairs}?overview=full&geometries=geojson`;
-        const res = await fetch(url);
-        if (res.ok) {
-          const data = await res.json();
-          if (data.routes && data.routes[0]?.geometry?.coordinates) {
-            const coords = data.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
-            setOsrmFetchedGeometries(prev => ({ ...prev, [routeId]: coords }));
-          }
-        }
-      } catch (err) {
-        console.warn('OSRM client-side route fallback fetch failed:', err);
-      }
-    });
-  }, [activeRoutes, osrmFetchedGeometries]);
+      const cacheKey = `${routeId}|${coordPairs}`;
 
-  // Compute polylines for active routes using true road geometries
+      if (
+        fetchedOsrmRef.current.has(cacheKey) ||
+        failedOsrmRef.current.has(cacheKey) ||
+        inFlightOsrmRef.current.has(cacheKey)
+      ) {
+        return;
+      }
+
+      inFlightOsrmRef.current.add(cacheKey);
+      const controller = new AbortController();
+      controllers.push(controller);
+      const timeoutId = window.setTimeout(() => controller.abort(), 6000);
+
+      fetch(
+        `https://router.project-osrm.org/route/v1/driving/${coordPairs}?overview=full&geometries=geojson`,
+        { signal: controller.signal }
+      )
+        .then((res) => {
+          if (!res.ok) throw new Error(`OSRM HTTP ${res.status}`);
+          return res.json();
+        })
+        .then((data) => {
+          if (cancelled) return;
+          const rawCoords = data?.routes?.[0]?.geometry?.coordinates;
+          if (!Array.isArray(rawCoords) || rawCoords.length < 2) {
+            failedOsrmRef.current.add(cacheKey);
+            return;
+          }
+          const coords = rawCoords
+            .map(c => [c[1], c[0]])
+            .filter(pt => isValidCoord(pt[0], pt[1]));
+          if (coords.length >= 2) {
+            fetchedOsrmRef.current.add(cacheKey);
+            setOsrmFetchedGeometries(prev => ({ ...prev, [cacheKey]: coords }));
+          } else {
+            failedOsrmRef.current.add(cacheKey);
+          }
+        })
+        .catch((err) => {
+          failedOsrmRef.current.add(cacheKey);
+          if (err?.name !== 'AbortError') {
+            console.warn('OSRM client-side route fallback fetch failed:', err);
+          }
+        })
+        .finally(() => {
+          window.clearTimeout(timeoutId);
+          inFlightOsrmRef.current.delete(cacheKey);
+        });
+    });
+
+    return () => {
+      cancelled = true;
+      controllers.forEach(c => c.abort());
+    };
+  }, [activeRoutes]);
+
+  // Compute polylines for active routes using true road geometries when available
   const routePolylines = useMemo(() => {
     if (!activeRoutes || activeRoutes.length === 0) return [];
     return activeRoutes.map((r, idx) => {
       const routeId = r.bus_code || `route-${idx}`;
+      const validItinerarySteps = (r.itinerary || []).filter(step => isValidCoord(step.lat, step.lon));
+      const coordPairs = validItinerarySteps.map(s => `${s.lon},${s.lat}`).join(';');
+      const cacheKey = `${routeId}|${coordPairs}`;
 
-      let roadCoords = null;
-      if (r.road_geometry && Array.isArray(r.road_geometry) && r.road_geometry.length > 0) {
-        roadCoords = r.road_geometry;
-      } else if (osrmFetchedGeometries[routeId]) {
-        roadCoords = osrmFetchedGeometries[routeId];
+      const backendRoadCoords = Array.isArray(r.road_geometry)
+        ? r.road_geometry.filter(pt => Array.isArray(pt) && isValidCoord(pt[0], pt[1]))
+        : [];
+      const osrmCoords = osrmFetchedGeometries[cacheKey];
+
+      let roadCoords;
+      let isRoadFollower = false;
+      if (backendRoadCoords.length >= 2) {
+        roadCoords = backendRoadCoords;
+        isRoadFollower = true;
+      } else if (Array.isArray(osrmCoords) && osrmCoords.length >= 2) {
+        roadCoords = osrmCoords;
+        isRoadFollower = true;
       } else {
-        roadCoords = (r.itinerary || [])
-          .filter(step => step.lat && step.lon)
-          .map(step => [step.lat, step.lon]);
+        roadCoords = validItinerarySteps.map(step => [step.lat, step.lon]);
       }
 
       return {
@@ -337,16 +399,20 @@ export default function LeafletMap({
         busCode: r.bus_code || `BUS-${idx + 1}`,
         color: ['#ff6b00', '#18201d', '#1f5f84', '#2b6e3b', '#6b46c1', '#b83280', '#0284c7'][idx % 7],
         positions: roadCoords,
-        totalRiders: r.total_riders || 48,
-        capacity: r.capacity || 55,
-        utilizationPct: r.utilization_pct || 87.2,
-        totalDistanceKm: r.total_distance_km || 22.4,
+        totalRiders: r.total_riders ?? null,
+        capacity: r.capacity ?? null,
+        utilizationPct: r.utilization_pct ?? null,
+        totalDistanceKm: r.total_distance_km ?? null,
         itinerary: r.itinerary || [],
-        commuteComfortCertified: r.commute_comfort_certified !== false,
-        isRoadFollower: (r.road_geometry && r.road_geometry.length > 0) || !!osrmFetchedGeometries[routeId],
+        commuteComfortCertified:
+          typeof r.commute_comfort_certified === 'boolean' ? r.commute_comfort_certified : null,
+        isRoadFollower,
       };
     });
   }, [activeRoutes, osrmFetchedGeometries]);
+
+  const anyRoadGeometry = routePolylines.some(r => r.isRoadFollower);
+  const validStops = useMemo(() => (stops || []).filter(s => isValidCoord(s.lat, s.lon)), [stops]);
 
   // Active isolated route object if a single bus is filtered
   const isolatedRoute = useMemo(() => {
@@ -399,6 +465,7 @@ export default function LeafletMap({
           <div className="flex items-center gap-1.5 bg-white border border-[#dfe5df] rounded-[7px] px-2.5 py-1">
             <Building2 className="h-3.5 w-3.5 text-[#ff6b00] shrink-0" />
             <select
+              aria-label="Filter institutions by district"
               value={selectedDistrict}
               onChange={(e) => {
                 setSelectedDistrict(e.target.value);
@@ -419,6 +486,7 @@ export default function LeafletMap({
               <Search className="h-3.5 w-3.5 text-[#69716d] shrink-0" />
               <input
                 type="text"
+                aria-label="Search colleges on map"
                 value={searchQuery}
                 placeholder={`Search colleges on map... (${institutionsList.length} registered)`}
                 onChange={(e) => {
@@ -457,7 +525,7 @@ export default function LeafletMap({
                         <div className="truncate">
                           <div className="font-bold truncate">{inst.name}</div>
                           <div className={`text-[10px] ${isCurrent ? 'text-[#dfe5df]' : 'text-[#69716d]'}`}>
-                            {inst.city} &bull; Fleet: {inst.fleet_size || 10} buses
+                            {inst.city || '—'} &bull; Fleet: {inst.fleet_size != null ? `${inst.fleet_size} buses` : '—'}
                           </div>
                         </div>
                         <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
@@ -616,9 +684,10 @@ export default function LeafletMap({
           className="w-full h-full min-h-[380px]"
         >
           <MapController
-            campusCenter={effectiveCenter}
+            campusLat={effectiveCenter[0]}
+            campusLng={effectiveCenter[1]}
             selectedStop={selectedStop}
-            stops={stops}
+            stops={validStops}
             autoFitTrigger={fitCounter}
             resetTrigger={resetCounter}
             focusedZone={focusedZone}
@@ -629,10 +698,14 @@ export default function LeafletMap({
           <TileLayer
             attribution={currentTile.attribution}
             url={currentTile.url}
+            eventHandlers={{
+              tileerror: () => setTileError(true),
+              tileload: () => setTileError(false),
+            }}
           />
 
           {/* 500m Pedestrian Walking Catchment Circles */}
-          {showCatchment && stops.map((s, idx) => (
+          {showCatchment && validStops.map((s, idx) => (
             <Circle
               key={`catchment-${s.stop_id || idx}`}
               center={[s.lat, s.lon]}
@@ -665,7 +738,7 @@ export default function LeafletMap({
           </Marker>
 
           {/* Transit Stops Markers with Click & Sequence Badges */}
-          {stops.map((s, idx) => {
+          {validStops.map((s, idx) => {
             const color = AREA_COLORS[s.area_id] || '#1f5f84';
             const isSelected = selectedStop && selectedStop.stop_id === s.stop_id;
 
@@ -752,8 +825,8 @@ export default function LeafletMap({
             );
           })}
 
-          {/* Turn-by-Turn Road Route Polylines (Smooth, Solid Road Network) */}
-          {showRoutes && routePolylines.map(line => {
+          {/* Turn-by-Turn Road Route Polylines */}
+          {showRoutes && routePolylines.filter(line => line.positions.length >= 2).map(line => {
             const isHovered = hoveredRouteId === line.id;
             const isSelected = selectedRoute?.id === line.id || activeBusFilter === line.busCode;
             const isFilteredOut = activeBusFilter !== 'ALL' && activeBusFilter !== line.busCode;
@@ -768,7 +841,7 @@ export default function LeafletMap({
                   opacity: isSelected ? 1.0 : (isFilteredOut ? 0.15 : (isHovered ? 0.95 : 0.80)),
                   lineCap: 'round',
                   lineJoin: 'round',
-                  dashArray: null,
+                  dashArray: line.isRoadFollower ? null : '6, 6',
                 }}
                 eventHandlers={{
                   mouseover: () => setHoveredRouteId(line.id),
@@ -781,20 +854,37 @@ export default function LeafletMap({
               >
                 <Tooltip sticky>
                   <div className="text-xs font-bold text-[#18201d] flex items-center gap-1.5">
-                    <span>{line.busCode} Road Trajectory</span>
-                    <span className="badge badge-sage text-[9px] py-0">OSRM Road Geometry</span>
+                    <span>{line.busCode} Trajectory</span>
+                    <span className={`badge ${line.isRoadFollower ? 'badge-sage' : 'badge-yellow'} text-[9px] py-0`}>
+                      {line.isRoadFollower ? 'OSRM Road Geometry' : 'Straight-Line Fallback'}
+                    </span>
                   </div>
                   <div className="text-[11px] text-[#69716d]">
-                    {line.totalRiders} / {line.capacity} Seats ({line.utilizationPct}%) &bull; {line.totalDistanceKm} km
+                    {line.totalRiders ?? '—'} / {line.capacity ?? '—'} Seats
+                    {line.utilizationPct != null ? ` (${line.utilizationPct}%)` : ''}
+                    {line.totalDistanceKm != null ? ` • ${line.totalDistanceKm} km` : ''}
                   </div>
-                  <div className="text-[10px] text-[#2b6e3b] font-medium pt-0.5">
-                    Max 60-Min Commute Certified
-                  </div>
+                  {line.commuteComfortCertified !== null && (
+                    <div className={`text-[10px] font-medium pt-0.5 ${line.commuteComfortCertified ? 'text-[#2b6e3b]' : 'text-[#c0392b]'}`}>
+                      {line.commuteComfortCertified
+                        ? 'Max 60-Min Commute Certified'
+                        : 'Exceeds 60-Min Commute Target'}
+                    </div>
+                  )}
                 </Tooltip>
               </Polyline>
             );
           })}
         </MapContainer>
+
+        {tileError && (
+          <div
+            role="status"
+            className="absolute top-3 left-1/2 -translate-x-1/2 z-[1001] bg-[#fdecea] border border-[#f5c6c2] text-[#c0392b] px-3 py-1.5 rounded-[7px] text-[11px] font-semibold shadow-sm"
+          >
+            Map tiles unavailable (offline or blocked by network policy). Stops and routes remain interactive.
+          </div>
+        )}
 
         {/* Interactive Map Quick Action Toolbar (Top-Right) */}
         <div className="absolute top-3 right-3 z-[1000] flex flex-col gap-1.5 bg-white/95 backdrop-blur-md p-1.5 rounded-[8px] border border-[#dfe5df] shadow-sm">
@@ -873,27 +963,37 @@ export default function LeafletMap({
               <div className="p-2 rounded bg-[#f7f8f5] border border-[#dfe5df]">
                 <span className="text-[10px] text-[#69716d] block">Passenger Load</span>
                 <span className="font-bold text-sm text-[#18201d]">
-                  {selectedRoute.totalRiders} / {selectedRoute.capacity}
+                  {selectedRoute.totalRiders ?? '—'} / {selectedRoute.capacity ?? '—'}
                 </span>
                 <span className="text-[10px] text-[#2b6e3b] font-medium block">
-                  {selectedRoute.utilizationPct}% Utilization
+                  {selectedRoute.utilizationPct != null ? `${selectedRoute.utilizationPct}% Utilization` : 'Utilization unavailable'}
                 </span>
               </div>
               <div className="p-2 rounded bg-[#f7f8f5] border border-[#dfe5df]">
                 <span className="text-[10px] text-[#69716d] block">Route Length</span>
                 <span className="font-bold text-sm text-[#18201d]">
-                  {selectedRoute.totalDistanceKm} km
+                  {selectedRoute.totalDistanceKm != null ? `${selectedRoute.totalDistanceKm} km` : '—'}
                 </span>
-                <span className="text-[10px] text-[#18201d] font-medium block">
-                  OSRM Road Geometry
+                <span className={`text-[10px] font-medium block ${selectedRoute.isRoadFollower ? 'text-[#2b6e3b]' : 'text-[#82660f]'}`}>
+                  {selectedRoute.isRoadFollower ? 'OSRM Road Geometry' : 'Straight-Line Fallback'}
                 </span>
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 p-1.5 rounded bg-[#eef5ee] border border-[#cbe3cb] text-[11px] text-[#2b6e3b] font-medium">
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              <span>Commute Comfort Certified: Safe under 60-min cap</span>
-            </div>
+            {selectedRoute.commuteComfortCertified !== null && (
+              <div className={`flex items-center gap-1.5 p-1.5 rounded border text-[11px] font-medium ${
+                selectedRoute.commuteComfortCertified
+                  ? 'bg-[#eef5ee] border-[#cbe3cb] text-[#2b6e3b]'
+                  : 'bg-[#fdecea] border-[#f5c6c2] text-[#c0392b]'
+              }`}>
+                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {selectedRoute.commuteComfortCertified
+                    ? 'Commute Comfort Certified: Safe under 60-min cap'
+                    : 'Commute Alert: Exceeds 60-min comfort cap'}
+                </span>
+              </div>
+            )}
 
             {/* Turn-by-Turn Sequential Itinerary */}
             <div className="space-y-1.5 pt-1">
@@ -902,10 +1002,14 @@ export default function LeafletMap({
               </span>
               <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
                 {selectedRoute.itinerary.map((step, idx) => {
-                  const isDepot = step.stop_id === 'DEPOT_CAMPUS' || idx === selectedRoute.itinerary.length - 1;
+                  const isDepot =
+                    step.node_type === 'depot_departure' ||
+                    step.node_type === 'depot_arrival' ||
+                    step.stop_id === 'DEPOT_CAMPUS';
+                  const stepKey = `${step.stop_id || step.name || 'step'}-${step.node_type || idx}`;
                   return (
                     <div
-                      key={idx}
+                      key={stepKey}
                       className={`p-2 rounded-[6px] border text-xs flex items-center justify-between gap-2 ${
                         isDepot
                           ? 'bg-[#18201d] text-white border-[#18201d]'
@@ -949,8 +1053,18 @@ export default function LeafletMap({
                 Campus Hub: {effectiveCampusName.split(' ')[0]}
               </span>
             </div>
-            <span className="text-[9px] font-mono text-[#2b6e3b] font-semibold">
-              OSRM Real Road Network
+            <span className={`text-[9px] font-mono font-semibold ${
+              routePolylines.length === 0
+                ? 'text-[#69716d]'
+                : anyRoadGeometry
+                ? 'text-[#2b6e3b]'
+                : 'text-[#82660f]'
+            }`}>
+              {routePolylines.length === 0
+                ? 'No active routes'
+                : anyRoadGeometry
+                ? 'OSRM Road Geometry'
+                : 'Straight-Line Fallback'}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[10px] text-[#69716d]">

@@ -50,6 +50,8 @@ def compute_seating_equity(area_metrics: Dict[str, Any]) -> Dict[str, Any]:
             "area_utilization_variance": None,
             "area_utilization_std": None,
             "mean_area_utilization_pct": None,
+            "max_area_utilization_pct": None,
+            "overcrowded_area_count": 0,
             "measured_areas_count": 0,
             "per_area_utilization_pct": {},
             "equity_status": "UNAVAILABLE",
@@ -67,14 +69,16 @@ def compute_seating_equity(area_metrics: Dict[str, Any]) -> Dict[str, Any]:
             cap_val = 0.0
             for b in buses:
                 if isinstance(b, dict):
-                    b_id = b.get("bus_id") or b.get("bus_code")
+                    b_id = b.get("bus_id")
+                    if b_id is None or b_id == "":
+                        b_id = b.get("bus_code")
                     seats = b.get("seats", b.get("capacity", 0))
                     try:
-                        seats_f = float(seats or 0)
+                        seats_f = float(0.0 if seats is None else seats)
                     except (ValueError, TypeError):
                         seats_f = 0.0
 
-                    if b_id:
+                    if b_id is not None and b_id != "":
                         if b_id not in seen_buses:
                             seen_buses.add(b_id)
                             cap_val += seats_f
@@ -82,7 +86,8 @@ def compute_seating_equity(area_metrics: Dict[str, Any]) -> Dict[str, Any]:
                         cap_val += seats_f
         else:
             try:
-                cap_val = float(metrics.get("capacity") or 0)
+                raw_cap = metrics.get("capacity")
+                cap_val = float(0.0 if raw_cap is None else raw_cap)
             except (ValueError, TypeError):
                 cap_val = 0.0
 
@@ -93,9 +98,8 @@ def compute_seating_equity(area_metrics: Dict[str, Any]) -> Dict[str, Any]:
             riders_val = -1.0  # Invalid non-numeric rider count
 
         # Area is valid only if capacity is positive and demand is non-negative
-        if cap_val > 0.0 and riders_val >= 0.0:
-            util = riders_val / cap_val
-            valid_utilizations[area_id] = util
+        if cap_val > 0.0 and riders_val >= 0.0 and math.isfinite(cap_val) and math.isfinite(riders_val):
+            valid_utilizations[area_id] = riders_val / cap_val
 
     n = len(valid_utilizations)
     if n == 0:
@@ -104,12 +108,17 @@ def compute_seating_equity(area_metrics: Dict[str, Any]) -> Dict[str, Any]:
             "area_utilization_variance": None,
             "area_utilization_std": None,
             "mean_area_utilization_pct": None,
+            "max_area_utilization_pct": None,
+            "overcrowded_area_count": 0,
             "measured_areas_count": 0,
             "per_area_utilization_pct": {},
             "equity_status": "UNAVAILABLE",
         }
 
     per_area_pct = {a: round(u * 100.0, 1) for a, u in valid_utilizations.items()}
+    max_u = max(valid_utilizations.values())
+    overcrowded_area_count = sum(1 for u in valid_utilizations.values() if u > 1.0)
+    max_area_pct = round(max_u * 100.0, 1)
 
     if n == 1:
         only_u = next(iter(valid_utilizations.values()))
@@ -118,6 +127,8 @@ def compute_seating_equity(area_metrics: Dict[str, Any]) -> Dict[str, Any]:
             "area_utilization_variance": None,
             "area_utilization_std": None,
             "mean_area_utilization_pct": round(only_u * 100.0, 1),
+            "max_area_utilization_pct": max_area_pct,
+            "overcrowded_area_count": overcrowded_area_count,
             "measured_areas_count": 1,
             "per_area_utilization_pct": per_area_pct,
             "equity_status": "INSUFFICIENT_AREAS",
@@ -129,12 +140,15 @@ def compute_seating_equity(area_metrics: Dict[str, Any]) -> Dict[str, Any]:
 
     if mean_u > 0.0:
         cv = std_dev / mean_u
-        equity = max(0.0, 1.0 - cv) * 100.0
-        equity_pct = round(equity, 1)
-        status = "VALID"
+        base_equity = max(0.0, 1.0 - cv) * 100.0
+        if max_u > 1.0:
+            # Penalize uniform or skewed overcrowding so 150% load never reports 100% equity
+            equity_pct = round(base_equity * min(1.0, 1.0 / max_u), 1)
+            status = "OVERCROWDED"
+        else:
+            equity_pct = round(base_equity, 1)
+            status = "VALID"
     else:
-        # Every measured area has zero demand. Mean is 0.0; CV is undefined (0/0).
-        # Empty buses provide no empirical basis for fair access or seat equity.
         equity_pct = None
         status = "ZERO_DEMAND"
 
@@ -143,6 +157,8 @@ def compute_seating_equity(area_metrics: Dict[str, Any]) -> Dict[str, Any]:
         "area_utilization_variance": round(variance, 6),
         "area_utilization_std": round(std_dev, 6),
         "mean_area_utilization_pct": round(mean_u * 100.0, 1),
+        "max_area_utilization_pct": max_area_pct,
+        "overcrowded_area_count": overcrowded_area_count,
         "measured_areas_count": n,
         "per_area_utilization_pct": per_area_pct,
         "equity_status": status,

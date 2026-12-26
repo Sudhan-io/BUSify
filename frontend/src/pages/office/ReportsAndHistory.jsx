@@ -4,9 +4,17 @@ import {
   Play,
   RefreshCw,
   FileSpreadsheet,
-  CheckCircle2
+  CheckCircle2,
+  AlertCircle
 } from 'lucide-react';
 import usePageTitle from '../../hooks/usePageTitle';
+
+const formatValue = (val, suffix = '') => {
+  if (val === null || val === undefined || (typeof val === 'number' && !Number.isFinite(val))) {
+    return '—';
+  }
+  return `${val}${suffix}`;
+};
 
 export default function ReportsAndHistory() {
   usePageTitle('Reports & History');
@@ -17,8 +25,10 @@ export default function ReportsAndHistory() {
     simulationError,
     benchmarkResult,
     setShowCsvModal,
-    handleUploadCsv
   } = useOutletContext();
+
+  const simSucceeded = simulationResult?.status === 'SUCCESS';
+  const kpis = simSucceeded ? (simulationResult.summary_kpis || {}) : null;
 
   return (
     <div className="space-y-6">
@@ -33,7 +43,7 @@ export default function ReportsAndHistory() {
         </div>
         <div className="flex items-center gap-2">
           <button
-            onClick={() => { setShowCsvModal(true); if (!benchmarkResult) handleUploadCsv(); }}
+            onClick={() => setShowCsvModal(true)}
             className="outline-button text-xs flex items-center gap-1.5"
           >
             <FileSpreadsheet className="h-3.5 w-3.5" />
@@ -68,45 +78,77 @@ export default function ReportsAndHistory() {
         )}
 
         {simulationResult ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div className="p-3.5 bg-[#f7f8f5] rounded-[8px] border border-[#dfe5df]">
-                <span className="text-[11px] text-[#69716d] block">Service Level Achieved</span>
-                <strong className="text-xl font-serif font-bold text-[#2b6e3b]">
-                  {simulationResult.summary_metrics?.optimized?.service_level_pct}%
-                </strong>
-                <span className="text-[10px] text-[#2b6e3b] block mt-0.5">Strict capacity compliance</span>
+          simSucceeded ? (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                <div className="p-3.5 bg-[#f7f8f5] rounded-[8px] border border-[#dfe5df]">
+                  <span className="text-[11px] text-[#69716d] block">Standing Passenger Reduction</span>
+                  <strong className="text-xl font-serif font-bold text-[#ff6b00]">
+                    {formatValue(kpis.standing_students_reduction_pct, '%')}
+                  </strong>
+                  <span className="text-[10px] text-[#69716d] block mt-0.5">Reduction vs. static baseline</span>
+                </div>
+                <div className="p-3.5 bg-[#f7f8f5] rounded-[8px] border border-[#dfe5df]">
+                  <span className="text-[11px] text-[#69716d] block">Service Equity Score Gain</span>
+                  <strong className="text-xl font-serif font-bold text-[#2b6e3b]">
+                    {formatValue(kpis.service_equity_score_gain)}
+                  </strong>
+                  <span className="text-[10px] text-[#69716d] block mt-0.5">Composite equity improvement</span>
+                </div>
+                <div className="p-3.5 bg-[#f7f8f5] rounded-[8px] border border-[#dfe5df]">
+                  <span className="text-[11px] text-[#69716d] block">Dynamic Overcrowded Trips</span>
+                  <strong className="text-xl font-serif font-bold text-[#18201d]">
+                    {formatValue(kpis.dynamic_overcrowded_trips_pct, '%')}
+                  </strong>
+                  <span className="text-[10px] text-[#69716d] block mt-0.5">Share of trips exceeding seat cap</span>
+                </div>
+                <div className="p-3.5 bg-[#f7f8f5] rounded-[8px] border border-[#dfe5df]">
+                  <span className="text-[11px] text-[#69716d] block">Total Students Transported</span>
+                  <strong className="text-xl font-serif font-bold text-[#18201d]">
+                    {kpis.total_students_transported != null
+                      ? kpis.total_students_transported.toLocaleString()
+                      : '—'}
+                  </strong>
+                  <span className="text-[10px] text-[#69716d] block mt-0.5">
+                    Across {simulationResult.simulated_days_count ?? '—'} simulated days
+                  </span>
+                </div>
+                <div className="p-3.5 bg-[#f7f8f5] rounded-[8px] border border-[#dfe5df]">
+                  <span className="text-[11px] text-[#69716d] block">Baseline Standing Students</span>
+                  <strong className="text-xl font-serif font-bold text-[#c0392b]">
+                    {kpis.baseline_total_standing_students != null
+                      ? kpis.baseline_total_standing_students.toLocaleString()
+                      : '—'}
+                  </strong>
+                  <span className="text-[10px] text-[#69716d] block mt-0.5">Under static fixed allocation</span>
+                </div>
+                <div className="p-3.5 bg-[#f7f8f5] rounded-[8px] border border-[#dfe5df]">
+                  <span className="text-[11px] text-[#69716d] block">Dynamic Standing Students</span>
+                  <strong className="text-xl font-serif font-bold text-[#2b6e3b]">
+                    {kpis.dynamic_total_standing_students != null
+                      ? kpis.dynamic_total_standing_students.toLocaleString()
+                      : '—'}
+                  </strong>
+                  <span className="text-[10px] text-[#69716d] block mt-0.5">Under BUSify dynamic dispatch</span>
+                </div>
               </div>
-              <div className="p-3.5 bg-[#f7f8f5] rounded-[8px] border border-[#dfe5df]">
-                <span className="text-[11px] text-[#69716d] block">Standing Passenger Reduction</span>
-                <strong className="text-xl font-serif font-bold text-[#ff6b00]">
-                  {simulationResult.improvements?.standing_students_reduction_pct}%
-                </strong>
-                <span className="text-[10px] text-[#ff6b00] block mt-0.5">Overcrowding prevented</span>
-              </div>
-              <div className="p-3.5 bg-[#f7f8f5] rounded-[8px] border border-[#dfe5df]">
-                <span className="text-[11px] text-[#69716d] block">Average Fleet Utilization</span>
-                <strong className="text-xl font-serif font-bold text-[#18201d]">
-                  {simulationResult.summary_metrics?.optimized?.avg_utilization_pct}%
-                </strong>
-                <span className="text-[10px] text-[#69716d] block mt-0.5">Balanced vehicle loading</span>
-              </div>
-              <div className="p-3.5 bg-[#f7f8f5] rounded-[8px] border border-[#dfe5df]">
-                <span className="text-[11px] text-[#69716d] block">Total Passenger Trips</span>
-                <strong className="text-xl font-serif font-bold text-[#18201d]">
-                  {simulationResult.summary_metrics?.optimized?.total_demand_served || '14,000+'}
-                </strong>
-                <span className="text-[10px] text-[#2b6e3b] block mt-0.5">Zero student left behind</span>
+
+              <div className="p-3 bg-[#eef5ee] border border-[#cbe3cb] rounded-[7px] text-xs text-[#2b6e3b] flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>
+                  <strong>{simulationResult.simulated_days_count ?? '—'}-Day Audit Verified:</strong> Backtest completed using historical demand records comparing baseline and dynamic allocations.
+                </span>
               </div>
             </div>
-
-            <div className="p-3 bg-[#eef5ee] border border-[#cbe3cb] rounded-[7px] text-xs text-[#2b6e3b] flex items-center gap-2">
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
+          ) : (
+            <div role="alert" className="p-3.5 bg-[#fdecea] border border-[#f5c6c2] rounded-[7px] text-xs text-[#c0392b] flex items-start gap-2">
+              <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
               <span>
-                <strong>7-Day Audit Verified:</strong> BUSify dynamic reallocations eliminated peak morning crowding across all residential corridors without requiring extra fleet acquisitions.
+                <strong>Backtest Audit Returned Status "{simulationResult.status || 'ERROR'}":</strong>{' '}
+                {simulationResult.message || simulationResult.detail || 'No historical records were available to complete the simulation.'}
               </span>
             </div>
-          </div>
+          )
         ) : (
           <div className="p-8 text-center bg-[#f7f8f5] rounded-[8px] border border-dashed border-[#dfe5df] text-xs text-[#69716d]">
             Click "Run 7-Day Backtest" to generate comparative audit metrics against static schedules.

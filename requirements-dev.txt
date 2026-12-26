@@ -1,0 +1,7 @@
+# BUSify Backend — Development & Test Dependencies
+# Install alongside production deps:
+#   pip install -r requirements.txt -r requirements-dev.txt
+# ============================================================
+
+pytest>=7.4.0
+httpx>=0.24.0

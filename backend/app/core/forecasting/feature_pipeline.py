@@ -9,7 +9,7 @@ def load_raw_area_demand_dataset() -> pd.DataFrame:
     then aggregates demand to the (area_id, date) level.
     """
     query = """
-    SELECT 
+    SELECT
         d.date,
         s.area_id,
         c.day_of_week,
@@ -19,6 +19,7 @@ def load_raw_area_demand_dataset() -> pd.DataFrame:
     FROM demand_obs d
     JOIN stops s ON d.stop_id = s.stop_id
     JOIN calendar c ON d.date = c.date
+    WHERE d.slot = 'morning'
     GROUP BY d.date, s.area_id, c.day_of_week, c.is_holiday, c.exam_flag
     ORDER BY s.area_id, d.date ASC
     """
@@ -45,13 +46,13 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
         g["is_friday"] = (g["day_of_week"] == 4).astype(int)
         g["day_of_month"] = g["date"].dt.day
         
-        # Lagged demand features
+        # Lagged operating-day demand features (offsets mirrored in lightgbm_model.py)
         g["lag_1"] = g["total_riders"].shift(1)
-        g["lag_7"] = g["total_riders"].shift(5)  # Approx 1 business week ago
-        
-        # Rolling window features
-        g["rolling_7_mean"] = g["total_riders"].shift(1).rolling(window=5, min_periods=1).mean()
-        g["rolling_14_mean"] = g["total_riders"].shift(1).rolling(window=10, min_periods=1).mean()
+        g["lag_7"] = g["total_riders"].shift(5)  # 5 operating days back (~1 business week)
+
+        # Rolling window features require full windows (no partial-window leakage)
+        g["rolling_7_mean"] = g["total_riders"].shift(1).rolling(window=5, min_periods=5).mean()
+        g["rolling_14_mean"] = g["total_riders"].shift(1).rolling(window=10, min_periods=10).mean()
         
         dfs.append(g)
         

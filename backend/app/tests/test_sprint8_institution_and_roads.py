@@ -36,28 +36,29 @@ def test_switch_active_institution(admin_headers):
         "default_capacity": 55
     }
     res_create = client.post("/api/institutions", json=payload, headers=admin_headers)
-    assert res_create.status_code == 200
+    assert res_create.status_code == 201
     created_id = res_create.json()["institution"]["id"]
 
-    res_switch = client.post(
-        "/api/institutions/active",
-        json={"institution_id": created_id},
-        headers=admin_headers,
-    )
-    assert res_switch.status_code == 200
-    data = res_switch.json()
-    assert data["active_institution"]["id"] == created_id
-    
-    # Confirm active endpoint reflects switch
-    res_active = client.get("/api/institutions/active")
-    assert res_active.json()["id"] == created_id
-    
-    # Switch back to VSB_KARUR
-    client.post(
-        "/api/institutions/active",
-        json={"institution_id": "VSB_KARUR"},
-        headers=admin_headers,
-    )
+    try:
+        res_switch = client.post(
+            "/api/institutions/active",
+            json={"institution_id": created_id},
+            headers=admin_headers,
+        )
+        assert res_switch.status_code == 200
+        data = res_switch.json()
+        assert data["active_institution"]["id"] == created_id
+
+        # Confirm active endpoint reflects switch
+        res_active = client.get("/api/institutions/active")
+        assert res_active.json()["id"] == created_id
+    finally:
+        # Always restore VSB_KARUR as active
+        client.post(
+            "/api/institutions/active",
+            json={"institution_id": "VSB_KARUR"},
+            headers=admin_headers,
+        )
 
 def test_campus_mutation_requires_officer_auth():
     """Campus registration and switching must reject unauthenticated callers."""
@@ -84,12 +85,18 @@ def test_create_custom_institution(admin_headers):
         "default_capacity": 55
     }
     res = client.post("/api/institutions", json=payload, headers=admin_headers)
-    assert res.status_code == 200
+    assert res.status_code == 201
     data = res.json()
     created = data["institution"]
     assert created["campus_code"] == "CIT-CBE"
     assert created["campus_lat"] == 11.0287
     assert created["total_fleet_size"] == 14
+    # Restore VSB_KARUR as active for subsequent tests
+    client.post(
+        "/api/institutions/active",
+        json={"institution_id": "VSB_KARUR"},
+        headers=admin_headers,
+    )
 
 def test_road_geometry_service_fallback_and_caching():
     """Verify road geometry service smoothly handles waypoints and returns coordinates."""

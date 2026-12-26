@@ -1,8 +1,13 @@
-from typing import List, Dict, Any, Optional
-from sqlalchemy import Column, String, Float, Integer, Boolean, JSON
+import logging
+from typing import Dict, Any, Optional
+from sqlalchemy import Column, String, Float, Integer, Boolean, JSON, UniqueConstraint
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from backend.app.database import Base
 from backend.app.config import settings
+
+logger = logging.getLogger(__name__)
+
 
 class Institution(Base):
     """
@@ -10,6 +15,9 @@ class Institution(Base):
     Resolves SEC-001 by persisting campus specifications to the database.
     """
     __tablename__ = "institutions"
+    __table_args__ = (
+        UniqueConstraint("campus_code", name="uq_institutions_campus_code"),
+    )
 
     id = Column(String(64), primary_key=True, index=True)
     name = Column(String(128), nullable=False)
@@ -82,8 +90,15 @@ def seed_default_institutions(db: Session) -> Optional[Institution]:
             corridors=DEFAULT_VSB_CORRIDORS,
         )
         db.add(vsb)
-        db.commit()
-        db.refresh(vsb)
+        try:
+            db.commit()
+            db.refresh(vsb)
+        except IntegrityError:
+            db.rollback()
+            logger.info("Default institution VSB_KARUR already seeded concurrently; reusing existing row.")
+            vsb = db.query(Institution).filter(Institution.id == "VSB_KARUR").first()
+            if vsb is None:
+                vsb = db.query(Institution).filter(Institution.campus_code == "VSBEC").first()
     else:
         # Update corridors to canonical if previously set to legacy defaults or empty
         if not vsb.corridors or any("Central & Vengamedu" in str(c) for c in (vsb.corridors or [])):

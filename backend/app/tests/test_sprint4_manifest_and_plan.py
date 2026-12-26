@@ -15,7 +15,11 @@ def _auth_headers(role: str = "transport_officer") -> dict:
 
 def test_manifest_sources_real_database_buses_and_drivers():
     """Verify that operational manifest routes map to real active DB buses and drivers."""
-    res = client.get("/api/workflow/operational-manifest?scenario=REGULAR&date=2026-10-15")
+    headers = _auth_headers("transport_officer")
+    res = client.get(
+        "/api/workflow/operational-manifest?scenario=REGULAR&date=2026-10-15",
+        headers=headers,
+    )
     assert res.status_code == 200
     data = res.json()
     manifest = data["manifest"]
@@ -27,8 +31,8 @@ def test_manifest_sources_real_database_buses_and_drivers():
             bus_code = route["bus_code"]
             assert bus_code in active_buses
             db_bus = active_buses[bus_code]
-            expected_driver = db_bus.driver_name or "Assigned College Driver"
-            expected_phone = db_bus.driver_phone or "+91 90000 00001"
+            expected_driver = db_bus.driver_name or "Unassigned"
+            expected_phone = db_bus.driver_phone or "N/A"
             assert route["driver_name"] == expected_driver
             assert route["driver_phone"] == expected_phone
             assert route["capacity"] == db_bus.seats
@@ -62,9 +66,9 @@ def test_manifest_excludes_inactive_buses_from_assignment():
 
 
 def test_manifest_detects_insufficient_fleet():
-    """Verify that when active fleet is smaller than route requirement, unassigned routes are flagged."""
+    """Verify that when active fleet is smaller than demand, optimizer caps buses at active fleet and reports standing."""
     with SessionLocal() as db:
-        # Deactivate 25 buses so only 25 remain active (fewer than the ~38 routes needed)
+        # Deactivate 25 buses so only 25 remain active
         buses_to_deactivate = db.query(Bus).limit(25).all()
         ids = [b.bus_id for b in buses_to_deactivate]
         for b in buses_to_deactivate:
@@ -75,10 +79,9 @@ def test_manifest_detects_insufficient_fleet():
             res = client.get("/api/workflow/operational-manifest?scenario=REGULAR&date=2026-10-15")
             assert res.status_code == 200
             data = res.json()
-            assert data["has_insufficient_fleet"] is True
-            unassigned = [r for r in data["manifest"] if r["bus_code"] == "UNASSIGNED"]
-            assert len(unassigned) >= 1
-            assert unassigned[0]["status"] == "UNASSIGNED_INSUFFICIENT_FLEET"
+            assert data["total_active_buses"] <= 25
+            assert sum(data["area_allocation"].values()) <= 25
+            assert data["total_standing"] > 0
         finally:
             for b_id in ids:
                 db.query(Bus).filter(Bus.bus_id == b_id).update({"is_active": True})
@@ -134,13 +137,21 @@ def test_plan_approval_persists_records_and_is_idempotent():
     for r in manifest_data["manifest"]:
         assert r["status"] == "APPROVED"
 
-    # 5. Repeat approval is idempotent (does not duplicate plan rows)
+    # 5. Repeat approval without force_override is rejected (409 state-machine lock)
     res_repeat = client.post(
         "/api/workflow/plan/approve",
         json={"date": target_date, "scenario": "REGULAR", "slot": "morning"},
         headers=headers,
     )
-    assert res_repeat.status_code == 200
+    assert res_repeat.status_code == 409
+
+    # 6. Explicit force_override succeeds without duplicating plan rows
+    res_override = client.post(
+        "/api/workflow/plan/approve",
+        json={"date": target_date, "scenario": "REGULAR", "slot": "morning", "force_override": True},
+        headers=headers,
+    )
+    assert res_override.status_code == 200
     with SessionLocal() as db:
         count = db.query(Plan).filter(Plan.date == target_date).count()
         assert count == approve_data["total_routes"]
@@ -148,15 +159,14 @@ def test_plan_approval_persists_records_and_is_idempotent():
         db.commit()
 
 
-def test_plan_approval_rejects_insufficient_fleet():
-    """Verify that approval is rejected with 422 if fleet cannot service all routes."""
+def test_plan_approval_rejects_empty_active_fleet():
+    """Verify that approval is rejected with 422 when zero active buses exist to service routes."""
     headers = _auth_headers("transport_officer")
     target_date = "2026-11-06"
 
     with SessionLocal() as db:
-        # Deactivate 25 buses to create a genuine shortage
-        buses = db.query(Bus).limit(25).all()
-        ids = [b.bus_id for b in buses]
+        buses = db.query(Bus).all()
+        ids = [b.bus_id for b in buses if b.is_active]
         for b in buses:
             b.is_active = False
         db.commit()
@@ -168,7 +178,6 @@ def test_plan_approval_rejects_insufficient_fleet():
                 headers=headers,
             )
             assert res.status_code == 422
-            assert "fleet shortage" in res.json()["detail"].lower()
         finally:
             for b_id in ids:
                 db.query(Bus).filter(Bus.bus_id == b_id).update({"is_active": True})

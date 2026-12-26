@@ -1,11 +1,16 @@
-import React from 'react';
+import React, { useId } from 'react';
 
-export default function InfoHint({ text, className = "" }) {
+export default function InfoHint({ text, className = '' }) {
+  const tooltipId = useId();
   if (!text) return null;
   return (
-    <span className={`info-hint ${className}`} tabIndex={0} role="tooltip" aria-label={text}>
+    <span
+      className={`info-hint ${className}`}
+      tabIndex={0}
+      aria-describedby={tooltipId}
+    >
       <span className="hint-trigger" aria-hidden="true">?</span>
-      <span className="hint-box">{text}</span>
+      <span id={tooltipId} role="tooltip" className="hint-box">{text}</span>
     </span>
   );
 }

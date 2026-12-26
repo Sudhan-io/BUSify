@@ -1,0 +1,28 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Databases & WAL/SHM artifacts
+*.db
+*.db-shm
+*.db-wal
+
+# Python caches & tests
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# VCS & misc
+.git
+*.docx
+*.pdf
+*.log

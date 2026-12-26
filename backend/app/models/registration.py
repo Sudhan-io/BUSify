@@ -1,9 +1,12 @@
-from sqlalchemy import Column, Integer, String, ForeignKey
+from sqlalchemy import Column, Integer, String, ForeignKey, UniqueConstraint
 from backend.app.database import Base
 
 class Registration(Base):
     """Anonymized student bus service registration record."""
     __tablename__ = "registrations"
+    __table_args__ = (
+        UniqueConstraint("student_hash", "academic_year", name="uq_registrations_student_year"),
+    )
 
     reg_id = Column(Integer, primary_key=True, autoincrement=True)
     student_hash = Column(String(64), nullable=False, index=True)

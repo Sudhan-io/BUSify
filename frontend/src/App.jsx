@@ -13,14 +13,29 @@ import StudentView from './views/StudentView';
 import NotFound from './pages/NotFound';
 import api, { onUnauthorized } from './services/api';
 import { statusColor, BACKEND_STATUS } from './constants/status';
+import { X } from 'lucide-react';
 import {
   isAuthenticated,
   getRole,
   getDisplayName,
-  clearSession,
+  describeError,
 } from './services/auth';
 import LoginModal from './components/LoginModal';
 import { DEFAULT_INSTITUTION } from './constants/institution';
+
+/** Returns today's date in IST (Asia/Kolkata) as YYYY-MM-DD. */
+function getTodayIST() {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
 
 /**
  * Single source of truth for backend status -> colour.
@@ -30,8 +45,7 @@ import { DEFAULT_INSTITUTION } from './constants/institution';
  * reported as fully operational on a dispatch console.
  */
 function AppShell() {
-  const [activeRole, setActiveRole] = useState('office');
-  const [selectedDate, setSelectedDate] = useState('2026-10-15');
+  const [selectedDate, setSelectedDate] = useState(getTodayIST);
   const [backendStatus, setBackendStatus] = useState(BACKEND_STATUS.CHECKING);
   const [activeInstitution, setActiveInstitution] = useState(DEFAULT_INSTITUTION);
   const [institutionsList, setInstitutionsList] = useState([DEFAULT_INSTITUTION]);
@@ -43,25 +57,31 @@ function AppShell() {
     role: getRole(),
     name: getDisplayName(),
   }));
+  const [sessionEpoch, setSessionEpoch] = useState(0);
   const [showLogin, setShowLogin] = useState(false);
   const [sessionNotice, setSessionNotice] = useState(null);
 
   // Any 401 from the API tears down the session and prompts re-auth.
   useEffect(() => {
-    onUnauthorized(() => {
+    const unsubscribe = onUnauthorized(() => {
       setSession({ authenticated: false, role: null, name: null });
+      setSessionEpoch((e) => e + 1);
       setSessionNotice('Your session expired. Please sign in again.');
       setShowLogin(true);
     });
+    return unsubscribe;
   }, []);
 
   // Load backend health and active institution presets
   useEffect(() => {
+    let cancelled = false;
     async function initPlatform() {
       try {
         const health = await api.getHealth();
+        if (cancelled) return;
         setBackendStatus(health.status === 'DEGRADED' ? BACKEND_STATUS.DEGRADED : BACKEND_STATUS.HEALTHY);
       } catch {
+        if (cancelled) return;
         // NOT a graceful fallback: the backend is unreachable, so say so.
         setBackendStatus(BACKEND_STATUS.OFFLINE);
       }
@@ -71,6 +91,7 @@ function AppShell() {
           api.getInstitutions(),
           api.getActiveInstitution()
         ]);
+        if (cancelled) return;
         if (insts && insts.length > 0) {
           setInstitutionsList(insts);
         }
@@ -78,10 +99,15 @@ function AppShell() {
           setActiveInstitution(active);
         }
       } catch (err) {
-        console.warn('Using default institution config:', err);
+        if (!cancelled) {
+          console.warn('Using default institution config:', err);
+        }
       }
     }
     initPlatform();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleLogin = async (username, password) => {
@@ -95,9 +121,10 @@ function AppShell() {
     return result;
   };
 
-  const handleLogout = () => {
-    clearSession();
+  const handleLogout = async () => {
+    await api.logout();
     setSession({ authenticated: false, role: null, name: null });
+    setSessionEpoch((e) => e + 1);
     setSessionNotice('Signed out.');
   };
 
@@ -112,13 +139,16 @@ function AppShell() {
   };
 
   const handleSelectInstitution = async (inst) => {
-    if (!requireSession()) return;
+    if (!requireSession()) return false;
     try {
       const active = await api.setActiveInstitution(inst.id);
       setActiveInstitution(active?.id ? active : inst);
+      setSessionNotice(null);
+      return true;
     } catch (err) {
       console.error('Failed to set active institution:', err);
-      setActiveInstitution(inst); // Fallback optimistic update
+      setSessionNotice(`Could not switch campus: ${describeError(err)}`);
+      return false;
     }
   };
 
@@ -139,8 +169,6 @@ function AppShell() {
     <div className="app-shell">
       {/* Global Editorial Navigation Header */}
       <Navbar
-        activeRole={activeRole}
-        setActiveRole={setActiveRole}
         selectedDate={selectedDate}
         setSelectedDate={setSelectedDate}
         backendStatus={backendStatus}
@@ -157,9 +185,17 @@ function AppShell() {
         <div
           role="status"
           className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[1100] rounded-lg border border-[#f5c6c2]
-                     bg-[#fdecea] px-4 py-2 text-xs text-[#c0392b] shadow-lg"
+                     bg-[#fdecea] px-4 py-2 text-xs text-[#c0392b] shadow-lg flex items-center gap-3"
         >
-          {sessionNotice}
+          <span>{sessionNotice}</span>
+          <button
+            type="button"
+            onClick={() => setSessionNotice(null)}
+            aria-label="Dismiss notice"
+            className="text-[#c0392b] hover:opacity-75 p-0.5 rounded"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
@@ -178,6 +214,7 @@ function AppShell() {
             path="/office"
             element={
               <OfficeLayout
+                key={sessionEpoch}
                 selectedDate={selectedDate}
                 activeInstitution={activeInstitution}
                 onSelectInstitution={handleSelectInstitution}
@@ -212,7 +249,7 @@ function AppShell() {
 
       {/* Editorial Footer */}
       <footer className="border-t border-[#dfe5df] bg-[#f7f8f5] px-[4vw] py-6 text-xs text-[#69716d] flex flex-col sm:flex-row items-center justify-between max-w-[1280px] mx-auto w-full gap-3">
-        <span>BUSify Platform &bull; {activeInstitution?.name || 'VSB Engineering College'} Transit Network</span>
+        <span>BUSify Platform &bull; {activeInstitution?.name || 'Campus'} Transit Network</span>
         <span className="flex items-center gap-2">
           <span
             className="status-dot"

@@ -11,6 +11,7 @@ FALLBACK POLICY:
 """
 
 import logging
+import threading
 import time
 from typing import List, Tuple
 
@@ -47,6 +48,7 @@ _osrm_session = _build_osrm_session()
 
 
 GEOMETRY_CACHE_MAX_ENTRIES = 128
+GEOMETRY_CACHE_TTL_SECONDS = 600.0
 
 
 class RoadGeometryService:
@@ -62,12 +64,37 @@ class RoadGeometryService:
     """
 
     def __init__(self):
-        self._cache: dict = {}
+        self._cache: dict[tuple, tuple[float, List[List[float]]]] = {}
+        self._lock = threading.Lock()
 
-    def _set_cache(self, key, value):
-        if len(self._cache) >= GEOMETRY_CACHE_MAX_ENTRIES:
-            self._cache.pop(next(iter(self._cache)))
-        self._cache[key] = value
+    def _get_cache(self, key: tuple) -> List[List[float]] | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                return None
+            expires_at, coords = entry
+            if now >= expires_at:
+                self._cache.pop(key, None)
+                return None
+            return coords
+
+    def _set_cache(self, key: tuple, value: List[List[float]]) -> None:
+        expires_at = time.monotonic() + GEOMETRY_CACHE_TTL_SECONDS
+        with self._lock:
+            if len(self._cache) >= GEOMETRY_CACHE_MAX_ENTRIES:
+                oldest_key = next(iter(self._cache), None)
+                if oldest_key is not None:
+                    self._cache.pop(oldest_key, None)
+            self._cache[key] = (expires_at, value)
+
+    @staticmethod
+    def _extract_coord(wp: dict, *keys: str):
+        for key in keys:
+            val = wp.get(key)
+            if val is not None:
+                return val
+        return None
 
     def get_road_geometry(
         self, waypoints: List[Tuple[float, float]]
@@ -87,12 +114,12 @@ class RoadGeometryService:
         if not waypoints or len(waypoints) < 2:
             return []
 
-        # Normalise heterogeneous input formats
+        # Normalise heterogeneous input formats (preserve valid 0.0 coordinates)
         norm_waypoints: List[Tuple[float, float]] = []
         for wp in waypoints:
             if isinstance(wp, dict):
-                lat = wp.get("lat") or wp.get("latitude")
-                lon = wp.get("lon") or wp.get("lng") or wp.get("longitude")
+                lat = self._extract_coord(wp, "lat", "latitude")
+                lon = self._extract_coord(wp, "lon", "lng", "longitude")
                 if lat is not None and lon is not None:
                     norm_waypoints.append((float(lat), float(lon)))
             elif isinstance(wp, (list, tuple)) and len(wp) >= 2:
@@ -103,8 +130,9 @@ class RoadGeometryService:
 
         # Cache key on rounded coordinates (5 decimal places ≈ 1.1 m precision)
         cache_key = tuple((round(lat, 5), round(lon, 5)) for lat, lon in norm_waypoints)
-        if cache_key in self._cache:
-            return self._cache[cache_key]
+        cached = self._get_cache(cache_key)
+        if cached is not None:
+            return cached
 
         # ── OSRM query ───────────────────────────────────────────────────────
         # OSRM coordinate format: lon,lat (note: reversed from Leaflet's lat,lon)
@@ -139,10 +167,9 @@ class RoadGeometryService:
 
         except requests.exceptions.Timeout:
             logger.error(
-                "OSRM request timed out after %.1fs for %d waypoints. URL: %s",
+                "OSRM request timed out after %.1fs for %d waypoints.",
                 settings.OSRM_REQUEST_TIMEOUT_SECONDS,
                 len(norm_waypoints),
-                url,
             )
         except requests.exceptions.ConnectionError:
             logger.error(
@@ -151,6 +178,8 @@ class RoadGeometryService:
             )
         except requests.exceptions.RequestException as exc:
             logger.error("OSRM request failed: %s", exc)
+        except ValueError as exc:
+            logger.error("OSRM /route returned a non-JSON body: %s", exc)
 
         # ── Fallback policy ──────────────────────────────────────────────────
         if settings.ENABLE_OFFLINE_HAVERSINE_FALLBACK:
@@ -160,9 +189,8 @@ class RoadGeometryService:
                 "Set ENABLE_OFFLINE_HAVERSINE_FALLBACK=False to enforce OSRM.",
                 len(norm_waypoints),
             )
-            fallback = [[lat, lon] for lat, lon in norm_waypoints]
-            self._set_cache(cache_key, fallback)
-            return fallback
+            # Never cache fallback geometry so recovery to live OSRM is immediate.
+            return [[lat, lon] for lat, lon in norm_waypoints]
 
         # Fallback disabled — raise so callers know routing failed
         raise RuntimeError(

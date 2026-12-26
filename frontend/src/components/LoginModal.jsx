@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { X, ShieldCheck } from 'lucide-react';
 import { describeError } from '../services/auth';
 
@@ -14,6 +14,24 @@ export default function LoginModal({ open, onClose, onAuthenticated }) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+  const usernameRef = useRef(null);
+  const prevFocusRef = useRef(null);
+
+  useEffect(() => {
+    if (!open) return;
+    prevFocusRef.current = document.activeElement;
+    usernameRef.current?.focus();
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      if (prevFocusRef.current && typeof prevFocusRef.current.focus === 'function') {
+        prevFocusRef.current.focus();
+      }
+    };
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -42,7 +60,7 @@ export default function LoginModal({ open, onClose, onAuthenticated }) {
 
   return (
     <div
-      className="fixed inset-0 z-[1200] flex items-center justify-center bg-black/45 p-4"
+      className="fixed inset-0 z-[100000] flex items-center justify-center bg-black/45 p-4"
       onClick={onClose}
     >
       <div
@@ -51,9 +69,6 @@ export default function LoginModal({ open, onClose, onAuthenticated }) {
         aria-labelledby="login-title"
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-sm rounded-2xl bg-white shadow-xl border border-[#e3e8e3] p-6"
-        onKeyDown={(e) => {
-          if (e.key === 'Escape') onClose();
-        }}
       >
         <div className="flex items-start justify-between mb-4">
           <div>
@@ -81,6 +96,7 @@ export default function LoginModal({ open, onClose, onAuthenticated }) {
               Username *
             </label>
             <input
+              ref={usernameRef}
               id="login-username"
               name="username"
               type="text"

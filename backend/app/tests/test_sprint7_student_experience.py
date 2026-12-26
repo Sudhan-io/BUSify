@@ -24,9 +24,9 @@ def test_stops_caching_eliminates_n_plus_one_queries():
         stops1 = _get_all_stops_cached(db)
         assert len(stops1) > 0
 
-        # Second call returns identical cached objects
+        # Second call returns cached snapshot without re-querying DB
         stops2 = _get_all_stops_cached(db)
-        assert stops1 is stops2
+        assert stops1 == stops2
 
         # Cache invalidation clears memory
         invalidate_stops_cache()

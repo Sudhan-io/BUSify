@@ -22,7 +22,30 @@ export const getToken = () => sessionStorage.getItem(TOKEN_KEY);
 export const getRole = () => sessionStorage.getItem(ROLE_KEY);
 export const getDisplayName = () => sessionStorage.getItem(NAME_KEY);
 
-export const isAuthenticated = () => Boolean(getToken());
+function isTokenExpired(token) {
+  if (!token || typeof token !== 'string') return true;
+  const parts = token.split('.');
+  if (parts.length !== 3) return true;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
+    const payload = JSON.parse(atob(padded));
+    if (typeof payload?.exp !== 'number') return false;
+    return Date.now() >= payload.exp * 1000;
+  } catch {
+    return true;
+  }
+}
+
+export const isAuthenticated = () => {
+  const token = getToken();
+  if (!token) return false;
+  if (isTokenExpired(token)) {
+    clearSession();
+    return false;
+  }
+  return true;
+};
 
 export const hasAdminRole = () => ADMIN_ROLES.includes(getRole());
 

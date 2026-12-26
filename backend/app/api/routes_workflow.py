@@ -1,73 +1,73 @@
 import csv
+import hmac
+import hashlib
 import io
 import json
+import logging
 import math
-import hashlib
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from fastapi import APIRouter, Depends, Query, HTTPException, Body, UploadFile, File, Form, Response, status
-from sqlalchemy.orm import Session
-from sqlalchemy import func
+
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Response, UploadFile, status
 from pydantic import BaseModel, Field
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from backend.app.api.validators import (
+    escape_like,
+    is_admin_user,
+    mask_phone,
+    parse_iso_date,
+    sanitize_csv_cell,
+    validate_area_id,
+    validate_coords,
+    validate_scenario,
+    validate_slot,
+)
+from backend.app.auth.auth_service import get_optional_user, require_admin
+from backend.app.config import settings
+from backend.app.core.allocation.equity import compute_seating_equity
+from backend.app.core.allocation.optimizer import FleetAllocationOptimizer
+from backend.app.core.data.anonymizer import hash_student_id
+from backend.app.core.data.synthetic_generator import AREAS_CONFIG
+from backend.app.core.forecasting.disaggregator import disaggregate_area_demand
+from backend.app.core.forecasting.lightgbm_model import forecaster
+from backend.app.core.routing.road_geometry_service import road_geometry_service
+from backend.app.core.routing.vrp_solver import CapacitatedVRPSolver
+from backend.app.core.schedule_utils import format_12h, format_24h
+from backend.app.core.simulation.simulator import BASELINE_ALLOCATION
 from backend.app.database import get_db
-from backend.app.auth.auth_service import require_admin
 from backend.app.models.bus import Bus
-from backend.app.models.stop import Stop
+from backend.app.models.calendar import Calendar
 from backend.app.models.plan import Plan
 from backend.app.models.registration import Registration
+from backend.app.models.stop import Stop
 from backend.app.models.student_attendance import StudentAttendance
-from backend.app.core.forecasting.lightgbm_model import forecaster
-from backend.app.core.allocation.optimizer import fleet_allocator
-from backend.app.core.allocation.equity import compute_seating_equity
-from backend.app.core.routing.vrp_solver import vrp_solver
-from backend.app.core.routing.road_geometry_service import road_geometry_service
-from backend.app.core.forecasting.disaggregator import disaggregate_area_demand
-from backend.app.core.data.synthetic_generator import AREAS_CONFIG
-from backend.app.core.data.anonymizer import hash_student_id
-from backend.app.core.simulation.simulator import BASELINE_ALLOCATION
-from backend.app.core.schedule_utils import format_12h, format_24h
-from backend.app.config import settings
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/workflow", tags=["College & Student Workflows"])
 
-# Driver roster for transit office dispatch manifests (fictitious demo numbers)
+_IS_PRODUCTION = (settings.ENVIRONMENT or "development").strip().lower() == "production"
+_UNASSIGNED_DRIVER_LABELS = frozenset({"", "unassigned", "assigned college driver", "unassigned (fleet shortage)"})
+_MAX_CSV_BYTES = 5 * 1024 * 1024
+_MAX_CSV_ROWS = 500
+_CSV_CHUNK_SIZE = 65_536
+
 DRIVERS_ROSTER = [
-  {"name": "R. Murugan", "phone": "+91 90000 00001"},
-  {"name": "S. Selvaraj", "phone": "+91 90000 00002"},
-  {"name": "K. Palanisamy", "phone": "+91 90000 00003"},
-  {"name": "M. Velusamy", "phone": "+91 90000 00004"},
-  {"name": "P. Ramachandran", "phone": "+91 90000 00005"},
-  {"name": "C. Karthikeyan", "phone": "+91 90000 00006"},
-  {"name": "A. Natarajan", "phone": "+91 90000 00007"},
-  {"name": "T. Subramani", "phone": "+91 90000 00008"},
-  {"name": "V. Dhanapal", "phone": "+91 90000 00009"},
-  {"name": "G. Manickam", "phone": "+91 90000 00010"},
+    {"name": "R. Murugan", "phone": "+91 90000 00001"},
+    {"name": "S. Selvaraj", "phone": "+91 90000 00002"},
+    {"name": "K. Palanisamy", "phone": "+91 90000 00003"},
+    {"name": "M. Velusamy", "phone": "+91 90000 00004"},
+    {"name": "P. Ramachandran", "phone": "+91 90000 00005"},
+    {"name": "C. Karthikeyan", "phone": "+91 90000 00006"},
+    {"name": "A. Natarajan", "phone": "+91 90000 00007"},
+    {"name": "T. Subramani", "phone": "+91 90000 00008"},
+    {"name": "V. Dhanapal", "phone": "+91 90000 00009"},
+    {"name": "G. Manickam", "phone": "+91 90000 00010"},
 ]
 
-
-class OptOutRequest(BaseModel):
-    student_roll: str
-    traveling_today: bool
-    date: Optional[str] = None
-
-
-class PlanApprovalRequest(BaseModel):
-    date: str = Field(..., description="Target dispatch date (YYYY-MM-DD)")
-    slot: str = Field(default="morning", description="Operational slot (morning or evening)")
-    scenario: str = Field(default="REGULAR", description="Academic scenario")
-
-
-# ── Student identity ────────────────────────────────────────────────────────
-# This deployment has no student account system, so there is nothing to
-# authenticate a student against. The previous behaviour — accept any roll
-# number and synthesise a profile — turned the public endpoint into an
-# enumeration oracle over the entire 2,200-student body.
-#
-# Binding the endpoints to a known roster closes that hole without inventing a
-# fake auth system. It is NOT a substitute for real student authentication:
-# see `C-01a` / `C-02` in docs/remediation/DEFECT_REGISTER.md for what a production
-# deployment still needs (per-student credentials, or an opaque session token
-# issued after login).
 DEMO_STUDENT_ROSTER = [
     {"roll_no": "21CS104", "name": "K. Vignesh", "department": "CSE - Final Year"},
     {"roll_no": "22ME045", "name": "S. Aravind", "department": "Mechanical - 3rd Year"},
@@ -76,12 +76,20 @@ DEMO_STUDENT_ROSTER = [
 ]
 
 
-def _resolve_known_student(roll_no: str) -> dict:
-    """Returns the roster entry for `roll_no`, or raises 404.
+class OptOutRequest(BaseModel):
+    student_roll: str = Field(..., min_length=1, max_length=32)
+    traveling_today: bool
+    date: Optional[str] = None
 
-    Rejecting unknown rolls is what removes the enumeration surface; a 404 also
-    avoids confirming/denying whether an arbitrary roll exists.
-    """
+
+class PlanApprovalRequest(BaseModel):
+    date: str = Field(..., description="Target dispatch date (YYYY-MM-DD)")
+    slot: str = Field(default="morning", description="Operational slot (morning or evening)")
+    scenario: str = Field(default="REGULAR", description="Academic scenario")
+    force_override: bool = Field(default=False, description="Explicitly override an already approved plan")
+
+
+def _resolve_known_student(roll_no: str) -> dict:
     normalised = (roll_no or "").strip().upper()
     for student in DEMO_STUDENT_ROSTER:
         if student["roll_no"].upper() == normalised:
@@ -92,111 +100,346 @@ def _resolve_known_student(roll_no: str) -> dict:
     )
 
 
-@router.get("/students", tags=["College & Student Workflows"])
-def list_commuters():
-    """
-    Public roster of known commuter accounts for this deployment.
+def _attendance_record_id(roll: str, date_str: str) -> str:
+    """HMAC-SHA256 primary key salted with STUDENT_HASH_SALT (no unsalted SHA256)."""
+    msg = f"{roll.strip().upper()}:{date_str}".encode("utf-8")
+    return hmac.new(settings.STUDENT_HASH_SALT.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
-    Already effectively public (the dashboard rendered a hardcoded copy of this
-    list), so exposing it via the API removes the frontend/backend duplication
-    rather than widening the surface.
-    """
+
+_STOPS_CACHE_LOCK = threading.Lock()
+_STOPS_CACHE: Optional[list[dict]] = None
+
+
+def _get_all_stops_cached(db: Session) -> list[dict]:
+    """Thread-safe cache storing plain dicts (never detached ORM instances)."""
+    global _STOPS_CACHE
+    with _STOPS_CACHE_LOCK:
+        if _STOPS_CACHE is not None:
+            return [dict(s) for s in _STOPS_CACHE]
+    rows = db.query(Stop).order_by(Stop.stop_id).all()
+    snapshot = [s.to_dict() for s in rows]
+    with _STOPS_CACHE_LOCK:
+        _STOPS_CACHE = snapshot
+    return [dict(s) for s in snapshot]
+
+
+def invalidate_stops_cache() -> None:
+    global _STOPS_CACHE
+    with _STOPS_CACHE_LOCK:
+        _STOPS_CACHE = None
+
+
+def _latest_academic_year(db: Session) -> Optional[str]:
+    row = (
+        db.query(Registration.academic_year)
+        .filter(Registration.academic_year.isnot(None))
+        .order_by(Registration.academic_year.desc())
+        .first()
+    )
+    return row[0] if row else None
+
+
+def _opted_out_counts_by_stop(db: Session, target_date: str, all_stops: list[dict]) -> dict[str, int]:
+    """Counts opted-out known roster commuters per assigned stop for the exact travel date."""
+    if not all_stops:
+        return {}
+    target_date_obj = datetime.strptime(target_date, "%Y-%m-%d").date()
+    opt_out_hashes = {
+        row[0]
+        for row in db.query(StudentAttendance.student_roll_hash)
+        .filter(
+            StudentAttendance.travel_date == target_date_obj,
+            StudentAttendance.traveling_today == False,  # noqa: E712
+        )
+        .all()
+    }
+    if not opt_out_hashes:
+        return {}
+    counts: dict[str, int] = {}
+    for student in DEMO_STUDENT_ROSTER:
+        s_hash = hash_student_id(student["roll_no"])
+        if s_hash in opt_out_hashes:
+            stop = all_stops[int(s_hash[:4], 16) % len(all_stops)]
+            counts[stop["stop_id"]] = counts.get(stop["stop_id"], 0) + 1
+    return counts
+
+
+def _extract_optimizer_metrics(alloc_res: dict) -> tuple[int, int, int]:
+    metrics = alloc_res.get("metrics") or {}
+    total_standing = metrics.get("total_predicted_standing_students", alloc_res.get("total_standing", 0))
+    total_empty = metrics.get("total_empty_seats", alloc_res.get("total_empty", 0))
+    total_churn = metrics.get("total_fleet_churn_adjustments", alloc_res.get("total_churn", 0))
+    return int(total_standing or 0), int(total_empty or 0), int(total_churn or 0)
+
+
+def _compute_area_equity(manifest: list[dict], default_capacity: int) -> dict:
+    area_metrics = {}
+    for a in AREAS_CONFIG.keys():
+        a_manifest = [m for m in manifest if m.get("area_id") == a]
+        a_riders = sum(m.get("allocated_riders", 0) for m in a_manifest)
+        seen_buses = set()
+        a_capacity = 0
+        for m in a_manifest:
+            b_code = m.get("bus_code")
+            b_cap = int(m.get("capacity", default_capacity))
+            if b_code and b_code != "UNASSIGNED":
+                if b_code not in seen_buses:
+                    seen_buses.add(b_code)
+                    a_capacity += b_cap
+            else:
+                a_capacity += b_cap
+        area_metrics[a] = {"riders": a_riders, "capacity": a_capacity}
+    return compute_seating_equity(area_metrics)
+
+
+def _build_manifest_from_persisted(
+    persisted_plans: list[Plan],
+    target_date: str,
+    slot: str,
+    scenario: str,
+    include_pii: bool,
+    baseline: dict,
+) -> dict:
+    manifest = []
+    area_alloc: dict[str, int] = {a: 0 for a in AREAS_CONFIG.keys()}
+    deployed_buses: dict[str, int] = {}
+
+    for p in persisted_plans:
+        try:
+            r_data = json.loads(p.route_json)
+        except Exception as exc:
+            logger.warning("Corrupt route_json for plan_id=%s: %s", p.plan_id, exc)
+            r_data = {}
+        bus_code = r_data.get("bus_code") or p.bus_id
+        cap = int(r_data.get("capacity") or settings.DEFAULT_BUS_CAPACITY)
+        riders = int(r_data.get("allocated_riders") if r_data.get("allocated_riders") is not None else (p.total_riders or 0))
+        phone = r_data.get("driver_phone") or "N/A"
+        if not include_pii:
+            phone = mask_phone(phone)
+        util_pct = round((riders / max(cap, 1)) * 100, 1)
+        area_alloc[p.area_id] = area_alloc.get(p.area_id, 0) + 1
+        if bus_code != "UNASSIGNED":
+            deployed_buses[bus_code] = cap
+
+        manifest.append({
+            "bus_code": bus_code,
+            "area_id": p.area_id,
+            "area_name": AREAS_CONFIG.get(p.area_id, {}).get("name", p.area_id),
+            "driver_name": r_data.get("driver_name") or "Unassigned",
+            "driver_phone": phone,
+            "capacity": cap,
+            "allocated_riders": riders,
+            "utilization_pct": util_pct,
+            "departure_time": r_data.get("departure_time", ""),
+            "departure_time_24h": r_data.get("departure_time_24h", ""),
+            "campus_arrival": r_data.get("campus_arrival", ""),
+            "campus_arrival_24h": r_data.get("campus_arrival_24h", ""),
+            "schedule_feasible": r_data.get("schedule_feasible", True),
+            "total_distance_km": r_data.get("total_distance_km", 0.0),
+            "stops_list": r_data.get("stops_list", []),
+            "stops_detail": r_data.get("stops_detail", []),
+            "status": "APPROVED",
+            "is_approved": True,
+        })
+
+    deployed_seats = sum(deployed_buses.values())
+    total_riders = sum(m["allocated_riders"] for m in manifest)
+    total_standing = sum(max(0, m["allocated_riders"] - m["capacity"]) for m in manifest)
+    total_empty = sum(max(0, m["capacity"] - m["allocated_riders"]) for m in manifest)
+    churn = sum(abs(area_alloc.get(a, 0) - baseline.get(a, 0)) for a in AREAS_CONFIG.keys())
+    equity_res = _compute_area_equity(manifest, settings.DEFAULT_BUS_CAPACITY)
+
+    return {
+        "date": target_date,
+        "slot": slot,
+        "scenario": scenario,
+        "surge_multiplier": 1.0,
+        "bus_capacity": settings.DEFAULT_BUS_CAPACITY,
+        "total_active_buses": len(manifest),
+        "total_seats_deployed": deployed_seats,
+        "total_expected_riders": total_riders,
+        "overall_utilization_pct": round(total_riders / deployed_seats * 100, 1) if deployed_seats > 0 else 0.0,
+        "seating_equity_pct": equity_res["seating_equity_pct"],
+        "area_utilization_variance": equity_res["area_utilization_variance"],
+        "per_area_utilization_pct": equity_res["per_area_utilization_pct"],
+        "equity_status": equity_res.get("equity_status", "VALID"),
+        "total_standing": total_standing,
+        "total_empty": total_empty,
+        "churn": churn,
+        "manifest": manifest,
+        "area_allocation": area_alloc,
+        "baseline_allocation": baseline,
+        "total_fleet_churn": churn,
+        "plan_status": "APPROVED",
+        "is_approved": True,
+        "approved_by": persisted_plans[0].approved_by if persisted_plans else None,
+        "has_insufficient_fleet": False,
+        "source": "PERSISTED_PLAN",
+    }
+
+
+@router.get("/students", tags=["College & Student Workflows"], dependencies=[Depends(require_admin)])
+def list_commuters():
+    """Returns the known demo commuter roster (requires transport officer/admin auth)."""
     return {
         "total_students": len(DEMO_STUDENT_ROSTER),
         "students": DEMO_STUDENT_ROSTER,
     }
 
 
-def _attendance_record_id(roll: str, date_str: str) -> str:
-    """Deterministic primary key for StudentAttendance: SHA256(roll + date)."""
-    return hashlib.sha256(f"{roll}:{date_str}".encode()).hexdigest()
-
 @router.get("/operational-manifest")
 def get_operational_manifest(
     date: str = Query(default=None, description="Operational Date (YYYY-MM-DD)"),
     scenario: str = Query(default="REGULAR", description="REGULAR, EXAM_DAY, PLACEMENT_DRIVE, MONSOON_RAIN"),
-    db: Session = Depends(get_db)
+    slot: str = Query(default="morning", description="Operational slot (morning or evening)"),
+    db: Session = Depends(get_db),
+    current_user: Optional[dict] = Depends(get_optional_user),
 ):
     """
-    Generates the actionable Transport Office Fleet Dispatch Manifest.
-    Shows assigned driver, route stops, passenger count, and capacity utilization.
+    Generates or returns the Transport Office Fleet Dispatch Manifest.
+    Returns persisted approved routes when an APPROVED plan matches (date, slot, scenario).
     """
-    target_date = date or datetime.now().date().strftime("%Y-%m-%d")
-    is_exam = scenario in ["EXAM_DAY", "PLACEMENT_DRIVE"]
-    surge_multiplier = 1.35 if scenario == "MONSOON_RAIN" else (1.15 if scenario == "EXAM_DAY" else 1.0)
+    target_date = parse_iso_date(date)
+    norm_scenario = validate_scenario(scenario)
+    norm_slot = validate_slot(slot)
+    include_pii = is_admin_user(current_user)
+    baseline = BASELINE_ALLOCATION.copy()
 
-    # 1. Forecast demand across all 5 zones
-    forecasts = {}
+    # If a persisted APPROVED plan matches exact (date, slot, scenario), return it truthfully
+    persisted_plans = (
+        db.query(Plan)
+        .filter(
+            Plan.date == target_date,
+            Plan.slot == norm_slot,
+            Plan.scenario == norm_scenario,
+            Plan.status == "APPROVED",
+        )
+        .order_by(Plan.area_id, Plan.bus_id)
+        .all()
+    )
+    if persisted_plans:
+        return _build_manifest_from_persisted(
+            persisted_plans, target_date, norm_slot, norm_scenario, include_pii, baseline
+        )
+
+    # Check calendar exam flag to avoid double-multiplying EXAM_DAY surge
+    cal_entry = db.query(Calendar).filter(Calendar.date == target_date).first()
+    cal_is_exam = bool(cal_entry.exam_flag) if cal_entry else False
+    is_exam = cal_is_exam or (norm_scenario in ("EXAM_DAY", "PLACEMENT_DRIVE"))
+
+    if norm_scenario == "MONSOON_RAIN":
+        surge_multiplier = 1.35
+    elif norm_scenario == "EXAM_DAY" and not cal_is_exam:
+        surge_multiplier = 1.15
+    else:
+        surge_multiplier = 1.0
+
+    # Active fleet from DB
+    try:
+        active_buses = db.query(Bus).filter(Bus.is_active == True).order_by(Bus.bus_id).all()  # noqa: E712
+    except Exception as exc:
+        logger.error("Database error querying active fleet: %s", exc)
+        raise HTTPException(status_code=500, detail="Database error querying active fleet.")
+
+    unique_active_buses = list({b.bus_id: b for b in active_buses}.values())
+    total_active_count = len(unique_active_buses)
+    avg_capacity = (
+        int(round(sum(int(b.seats or settings.DEFAULT_BUS_CAPACITY) for b in unique_active_buses) / total_active_count))
+        if total_active_count > 0
+        else settings.DEFAULT_BUS_CAPACITY
+    )
+
+    # 1. Forecast real p50 & p90 demand across all zones
+    all_stops = _get_all_stops_cached(db)
+    opt_outs_by_stop = _opted_out_counts_by_stop(db, target_date, all_stops)
+    stop_area_map = {s["stop_id"]: s["area_id"] for s in all_stops}
+    opt_outs_by_area: dict[str, int] = {}
+    for s_id, cnt in opt_outs_by_stop.items():
+        a_id = stop_area_map.get(s_id)
+        if a_id:
+            opt_outs_by_area[a_id] = opt_outs_by_area.get(a_id, 0) + cnt
+
+    forecasts_p90: dict[str, int] = {}
+    forecasts_p50: dict[str, int] = {}
     for area_id in AREAS_CONFIG.keys():
         pred = forecaster.predict_for_date(target_date, area_id, exam_flag=is_exam)
-        forecasts[area_id] = int(round(pred["p90_demand"] * surge_multiplier))
+        area_opt_outs = opt_outs_by_area.get(area_id, 0)
+        forecasts_p90[area_id] = max(0, int(round(pred["p90_demand"] * surge_multiplier)) - area_opt_outs)
+        forecasts_p50[area_id] = max(0, int(round(pred["p50_demand"] * surge_multiplier)) - area_opt_outs)
 
-    # 2. Solve optimal fleet allocation (uses canonical BASELINE_ALLOCATION, resolving ALLOC-001)
-    baseline = BASELINE_ALLOCATION.copy()
-    alloc_res = fleet_allocator.solve(forecasts, baseline)
+    # 2. Solve fleet allocation with real active fleet size & average capacity
+    optimizer = FleetAllocationOptimizer(total_fleet=max(total_active_count, 0), bus_capacity=max(avg_capacity, 10))
+    alloc_res = optimizer.solve(forecasts_p90, baseline)
     optimized_allocation = alloc_res["allocation"]
+    total_standing, total_empty, churn = _extract_optimizer_metrics(alloc_res)
 
-    # 3. Assemble Driver Dispatch Sheets for active vehicles sourced from database
-    try:
-        active_buses = db.query(Bus).filter(Bus.is_active == True).order_by(Bus.bus_id).all()
-        unique_active_buses = {b.bus_id: b for b in active_buses}.values()
-        deployed_seats = sum(int(b.seats) for b in unique_active_buses if b.seats is not None)
-    except Exception as err:
-        raise HTTPException(status_code=500, detail=f"Database error querying active fleet: {str(err)}")
-
-    # Check whether a persisted plan exists in DB for this date and slot
-    persisted_plans = db.query(Plan).filter(Plan.date == target_date, Plan.slot == "morning").all()
-    is_plan_approved = len(persisted_plans) > 0
-
-    available_by_area = {a: [b for b in active_buses if b.default_area_id == a] for a in AREAS_CONFIG.keys()}
-    assigned_bus_ids = set()
-    manifest = []
+    # 3. Assign active buses & solve routes
+    available_by_area = {a: [b for b in unique_active_buses if b.default_area_id == a] for a in AREAS_CONFIG.keys()}
+    assigned_bus_ids: set[str] = set()
+    deployed_seats = 0
+    manifest: list[dict] = []
     has_insufficient_fleet = False
+    direction = "EVENING_DROP" if norm_slot == "evening" else "MORNING_PICKUP"
+
+    vrp = CapacitatedVRPSolver(bus_capacity=max(avg_capacity, 10))
 
     for area_id, bus_count in optimized_allocation.items():
         area_info = AREAS_CONFIG.get(area_id, {})
-        area_p90 = forecasts[area_id]
-        area_p50 = int(round(area_p90 * 0.85))
+        area_p90 = forecasts_p90[area_id]
+        area_p50 = min(forecasts_p50[area_id], area_p90)
+        if bus_count <= 0 or area_p90 <= 0:
+            continue
 
-        # Disaggregate and solve routes for this area (geometry not needed for tabular trip manifest)
         stops_payload = disaggregate_area_demand(area_id=area_id, area_p50=area_p50, area_p90=area_p90)
-        routes_res = vrp_solver.solve(area_id=area_id, stops=stops_payload, num_buses=bus_count, include_road_geometry=False)
-        active_routes = routes_res.get("routes", [])
+        if not stops_payload:
+            continue
 
-        for r_i, route in enumerate(active_routes):
-            # 1. Match eligible active bus from home area
-            eligible_bus = None
-            for b in available_by_area.get(area_id, []):
-                if b.bus_id not in assigned_bus_ids:
-                    eligible_bus = b
-                    break
-            # 2. If home area fleet exhausted, borrow from pool of available active buses
+        try:
+            routes_res = vrp.solve(
+                area_id=area_id,
+                stops=stops_payload,
+                num_buses=bus_count,
+                include_road_geometry=False,
+                direction=direction,
+            )
+        except RuntimeError as exc:
+            logger.error("Routing engine unavailable for %s: %s", area_id, exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Routing engine (OSRM) is temporarily unavailable. Please retry shortly.",
+            )
+
+        for route in routes_res.get("routes", []):
+            eligible_bus = next(
+                (b for b in available_by_area.get(area_id, []) if b.bus_id not in assigned_bus_ids),
+                None,
+            )
             if not eligible_bus:
-                for b in active_buses:
-                    if b.bus_id not in assigned_bus_ids:
-                        eligible_bus = b
-                        break
+                eligible_bus = next((b for b in unique_active_buses if b.bus_id not in assigned_bus_ids), None)
 
-            # Calculate start and end pickup times
             itinerary = route.get("itinerary", [])
+            pickup_stops = [s for s in itinerary if s.get("node_type") in ("pickup_stop", "drop_stop")]
             first_pickup = itinerary[0]["time"] if itinerary else settings.EARLIEST_ROUTE_DEPARTURE
             campus_arrival = settings.FIRST_CLASS_ARRIVAL_TIME
 
             if eligible_bus:
                 assigned_bus_ids.add(eligible_bus.bus_id)
                 bus_code = eligible_bus.bus_id
-                driver_name = eligible_bus.driver_name or "Assigned College Driver"
-                driver_phone = eligible_bus.driver_phone or "+91 90000 00001"
+                driver_name = eligible_bus.driver_name or "Unassigned"
+                raw_phone = eligible_bus.driver_phone or "N/A"
+                driver_phone = raw_phone if include_pii else mask_phone(raw_phone)
                 bus_capacity = int(eligible_bus.seats) if eligible_bus.seats is not None else settings.DEFAULT_BUS_CAPACITY
-                route_status = "APPROVED" if is_plan_approved else "PENDING_APPROVAL"
+                deployed_seats += bus_capacity
+                route_status = "PENDING_APPROVAL"
             else:
                 has_insufficient_fleet = True
                 bus_code = "UNASSIGNED"
                 driver_name = "UNASSIGNED (Fleet Shortage)"
                 driver_phone = "N/A"
-                bus_capacity = settings.DEFAULT_BUS_CAPACITY
+                bus_capacity = avg_capacity
                 route_status = "UNASSIGNED_INSUFFICIENT_FLEET"
 
+            riders = int(route.get("total_riders", 0))
             manifest.append({
                 "bus_code": bus_code,
                 "area_id": area_id,
@@ -204,15 +447,15 @@ def get_operational_manifest(
                 "driver_name": driver_name,
                 "driver_phone": driver_phone,
                 "capacity": bus_capacity,
-                "allocated_riders": route.get("total_riders", 0),
-                "utilization_pct": route.get("utilization_pct", 0.0),
+                "allocated_riders": riders,
+                "utilization_pct": round((riders / max(bus_capacity, 1)) * 100, 1),
                 "departure_time": format_12h(first_pickup),
                 "departure_time_24h": format_24h(first_pickup),
                 "campus_arrival": format_12h(campus_arrival),
                 "campus_arrival_24h": format_24h(campus_arrival),
                 "schedule_feasible": route.get("schedule_feasible", True),
                 "total_distance_km": route.get("total_distance_km", 0.0),
-                "stops_list": [s.get("name", "") for s in itinerary if s.get("node_type") == "pickup_stop"],
+                "stops_list": [s.get("name", "") for s in pickup_stops],
                 "stops_detail": [
                     {
                         "name": s.get("name", ""),
@@ -221,43 +464,22 @@ def get_operational_manifest(
                         "boarded": s.get("boarded", 0),
                         "node_type": s.get("node_type", "pickup_stop"),
                     }
-                    for s in itinerary
-                    if s.get("node_type") == "pickup_stop"
+                    for s in pickup_stops
                 ],
                 "status": route_status,
-                "is_approved": is_plan_approved,
+                "is_approved": False,
             })
 
-    capacity = settings.DEFAULT_BUS_CAPACITY
     total_riders = sum(m["allocated_riders"] for m in manifest)
     overall_utilization_pct = round(total_riders / deployed_seats * 100, 1) if deployed_seats > 0 else 0.0
-
-    # Calculate per-area demand and allocated seat capacity for seating equity (resolves DATA-003)
-    area_metrics = {}
-    for a in AREAS_CONFIG.keys():
-        a_manifest = [m for m in manifest if m.get("area_id") == a]
-        a_riders = sum(m.get("allocated_riders", 0) for m in a_manifest)
-        # Deduplicate bus capacity by bus_code to prevent multi-leg vehicle double counting
-        seen_buses = set()
-        a_capacity = 0
-        for m in a_manifest:
-            b_code = m.get("bus_code")
-            b_cap = m.get("capacity", capacity)
-            if b_code:
-                if b_code not in seen_buses:
-                    seen_buses.add(b_code)
-                    a_capacity += b_cap
-            else:
-                a_capacity += b_cap
-        area_metrics[a] = {"riders": a_riders, "capacity": a_capacity}
-
-    equity_res = compute_seating_equity(area_metrics)
+    equity_res = _compute_area_equity(manifest, avg_capacity)
 
     return {
         "date": target_date,
-        "scenario": scenario,
+        "slot": norm_slot,
+        "scenario": norm_scenario,
         "surge_multiplier": surge_multiplier,
-        "bus_capacity": capacity,
+        "bus_capacity": avg_capacity,
         "total_active_buses": len(manifest),
         "total_seats_deployed": deployed_seats,
         "total_expected_riders": total_riders,
@@ -266,9 +488,10 @@ def get_operational_manifest(
         "area_utilization_variance": equity_res["area_utilization_variance"],
         "per_area_utilization_pct": equity_res["per_area_utilization_pct"],
         "equity_status": equity_res.get("equity_status", "VALID"),
-        "total_standing": alloc_res.get("total_standing", 0),
-        "total_empty": alloc_res.get("total_empty", 0),
-        "churn": alloc_res.get("total_churn", 0),
+        "total_standing": total_standing,
+        "total_empty": total_empty,
+        "churn": churn,
+        "total_opt_outs_applied": sum(opt_outs_by_stop.values()),
         "manifest": manifest,
         "area_allocation": optimized_allocation,
         "baseline_allocation": baseline,
@@ -276,68 +499,109 @@ def get_operational_manifest(
             abs(optimized_allocation.get(a, 0) - baseline.get(a, 0))
             for a in optimized_allocation
         ),
-        "plan_status": "APPROVED" if is_plan_approved else ("INSUFFICIENT_FLEET" if has_insufficient_fleet else "DRAFT"),
-        "is_approved": is_plan_approved,
+        "plan_status": "INSUFFICIENT_FLEET" if has_insufficient_fleet else "DRAFT",
+        "is_approved": False,
         "has_insufficient_fleet": has_insufficient_fleet,
+        "source": "COMPUTED_DRAFT",
     }
 
-@router.post("/plan/approve", dependencies=[Depends(require_admin)])
+
+@router.post("/plan/approve")
 def approve_daily_dispatch_plan(
     payload: PlanApprovalRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: dict = Depends(require_admin),
 ):
     """
-    Validates and officially approves today's fleet dispatch manifest,
-    persisting route assignments to the database plans table (Resolves M-13 / H-21).
-    Enforces transport officer authentication and uses database transactions.
+    Validates and approves the fleet dispatch manifest for (date, slot, scenario).
+    Rejects re-approval of already-APPROVED plans with HTTP 409 unless force_override=True.
     """
-    target_date = payload.date
-    slot = payload.slot or "morning"
-    scenario = payload.scenario or "REGULAR"
+    target_date = parse_iso_date(payload.date, default_today=False)
+    slot = validate_slot(payload.slot)
+    scenario = validate_scenario(payload.scenario)
+    approver = str(current_user.get("sub") or current_user.get("username") or "unknown")
 
-    # 1. Generate full operational manifest for validation
-    manifest_payload = get_operational_manifest(date=target_date, scenario=scenario, db=db)
+    existing_approved = (
+        db.query(Plan)
+        .filter(Plan.date == target_date, Plan.slot == slot, Plan.status == "APPROVED")
+        .all()
+    )
+    if existing_approved and not payload.force_override:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Dispatch plan for {target_date} ({slot}) is already APPROVED "
+                f"(scenario={existing_approved[0].scenario}). Pass force_override=true to replace it."
+            ),
+        )
+
+    # Temporarily compute draft manifest (bypassing persisted plan if overriding)
+    if existing_approved and payload.force_override:
+        # Delete old approved inside same transaction after validation succeeds
+        manifest_payload = _compute_draft_for_approval(target_date, scenario, slot, db, current_user)
+    else:
+        manifest_payload = get_operational_manifest(
+            date=target_date, scenario=scenario, slot=slot, db=db, current_user=current_user
+        )
+
     manifest_rows = manifest_payload.get("manifest", [])
-
     if not manifest_rows:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Cannot approve empty manifest: no routes scheduled.",
         )
 
-    # 2. Validate fleet readiness and absence of shortages
     unassigned = [m for m in manifest_rows if m["bus_code"] == "UNASSIGNED"]
     if unassigned:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Cannot approve dispatch: {len(unassigned)} route(s) lack assigned vehicles due to fleet shortage.",
         )
 
     assigned_buses = [m["bus_code"] for m in manifest_rows]
     if len(assigned_buses) != len(set(assigned_buses)):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Duplicate bus assignment detected in manifest.",
         )
 
-    # Verify all assigned buses are active in database
+    # Enforce unique named active drivers across dispatchable buses
+    seen_drivers: dict[str, str] = {}
+    for m in manifest_rows:
+        d_name = (m.get("driver_name") or "").strip()
+        if d_name.lower() in _UNASSIGNED_DRIVER_LABELS:
+            continue
+        key = d_name.lower()
+        if key in seen_drivers:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Duplicate driver assignment: '{d_name}' is assigned to both "
+                    f"'{seen_drivers[key]}' and '{m['bus_code']}'."
+                ),
+            )
+        seen_drivers[key] = m["bus_code"]
+
     db_active_ids = {
         b[0]
         for b in db.query(Bus.bus_id)
-        .filter(Bus.is_active == True, Bus.bus_id.in_(assigned_buses))
+        .filter(Bus.is_active == True, Bus.bus_id.in_(assigned_buses))  # noqa: E712
         .all()
     }
     invalid_buses = set(assigned_buses) - db_active_ids
     if invalid_buses:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"Assigned buses are inactive or missing from database: {sorted(invalid_buses)}",
         )
 
-    # 3. Transactional persistence: atomically replace prior plan for (date, slot)
     try:
-        db.query(Plan).filter(Plan.date == target_date, Plan.slot == slot).delete()
+        old_plans = db.query(Plan).filter(Plan.date == target_date, Plan.slot == slot).all()
+        for old_plan in old_plans:
+            db.delete(old_plan)
+        db.flush()
         created_plans = []
+        now_utc = datetime.now(timezone.utc)
         for m in manifest_rows:
             route_summary = {
                 "bus_code": m["bus_code"],
@@ -349,6 +613,7 @@ def approve_daily_dispatch_plan(
                 "departure_time_24h": m["departure_time_24h"],
                 "campus_arrival": m["campus_arrival"],
                 "campus_arrival_24h": m["campus_arrival_24h"],
+                "schedule_feasible": m.get("schedule_feasible", True),
                 "stops_list": m.get("stops_list", []),
                 "stops_detail": m.get("stops_detail", []),
                 "total_distance_km": m.get("total_distance_km", 0.0),
@@ -361,32 +626,66 @@ def approve_daily_dispatch_plan(
                 scenario=scenario,
                 status="APPROVED",
                 total_riders=m["allocated_riders"],
+                approved_by=approver,
                 route_json=json.dumps(route_summary),
-                created_at=datetime.now(timezone.utc),
+                created_at=now_utc,
             )
             db.add(plan)
             created_plans.append(plan)
-
         db.commit()
         for p in created_plans:
             db.refresh(p)
-    except Exception as err:
+    except IntegrityError:
         db.rollback()
         raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Concurrent approval detected for {target_date} ({slot}). Please refresh plan status.",
+        )
+    except Exception as exc:
+        db.rollback()
+        logger.error("Failed to persist dispatch plan for %s (%s): %s", target_date, slot, exc)
+        raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to persist dispatch plan: {str(err)}",
+            detail="Failed to persist dispatch plan.",
         )
 
     return {
         "success": True,
         "status": "APPROVED",
-        "message": f"Successfully approved and persisted daily dispatch plan for {target_date} ({len(created_plans)} routes).",
+        "message": f"Successfully approved and persisted daily dispatch plan for {target_date} ({slot}, {len(created_plans)} routes).",
         "date": target_date,
         "slot": slot,
         "scenario": scenario,
+        "approved_by": approver,
         "total_routes": len(created_plans),
         "plan_ids": [p.plan_id for p in created_plans],
     }
+
+
+def _compute_draft_for_approval(
+    target_date: str,
+    scenario: str,
+    slot: str,
+    db: Session,
+    current_user: dict,
+) -> dict:
+    """Computes a fresh draft manifest for force_override without committing premature deletes."""
+    old_rows = (
+        db.query(Plan)
+        .filter(Plan.date == target_date, Plan.slot == slot, Plan.status == "APPROVED")
+        .all()
+    )
+    for row in old_rows:
+        row.status = "SUPERSEDED"
+    db.flush()
+    try:
+        return get_operational_manifest(
+            date=target_date, scenario=scenario, slot=slot, db=db, current_user=current_user
+        )
+    except Exception:
+        db.rollback()
+        raise
+
 
 @router.get("/plan/status")
 def get_plan_status(
@@ -395,85 +694,74 @@ def get_plan_status(
     db: Session = Depends(get_db),
 ):
     """Retrieves persisted dispatch plan approval status from database."""
-    plans = db.query(Plan).filter(Plan.date == date, Plan.slot == slot).all()
+    target_date = parse_iso_date(date, default_today=False)
+    norm_slot = validate_slot(slot)
+    plans = db.query(Plan).filter(Plan.date == target_date, Plan.slot == norm_slot).all()
     if not plans:
         return {
             "exists": False,
             "status": "DRAFT",
-            "date": date,
-            "slot": slot,
+            "date": target_date,
+            "slot": norm_slot,
             "total_routes": 0,
+            "approved_by": None,
             "created_at": None,
         }
     return {
         "exists": True,
         "status": plans[0].status or "APPROVED",
-        "date": date,
-        "slot": slot,
+        "date": target_date,
+        "slot": norm_slot,
         "scenario": plans[0].scenario or "REGULAR",
         "total_routes": len(plans),
+        "approved_by": plans[0].approved_by,
         "created_at": plans[0].created_at.isoformat() if plans[0].created_at else None,
     }
 
-_STOPS_CACHE: Optional[list] = None
-
-def _get_all_stops_cached(db: Session) -> list:
-    """Returns cached list of Stop records to avoid N+1 queries on student profile requests (Resolves DATA-006 / H-10)."""
-    global _STOPS_CACHE
-    if _STOPS_CACHE is None:
-        _STOPS_CACHE = db.query(Stop).order_by(Stop.stop_id).all()
-    return _STOPS_CACHE
-
-def invalidate_stops_cache():
-    """Invalidates cached stops when stops are added or modified."""
-    global _STOPS_CACHE
-    _STOPS_CACHE = None
 
 @router.get("/student-profile")
 def get_student_profile(
     roll_no: str = Query(default="21CS104", description="Student Roll Number"),
-    date: str = Query(default=None, description="Travel Date"),
-    db: Session = Depends(get_db)
+    date: str = Query(default=None, description="Travel Date (YYYY-MM-DD)"),
+    db: Session = Depends(get_db),
+    current_user: Optional[dict] = Depends(get_optional_user),
 ):
     """
-    Returns authentic student commuter transit profile, digital boarding ticket,
-    guaranteed seat assignment, driver emergency contact, and real-time opt-out status.
-
-    Public by design (a commuter must be able to view their own pass without a
-    login), but scoped to the known roster — see DEMO_STUDENT_ROSTER.
+    Returns commuter transit profile for a valid known roll number.
+    Masks driver_phone for unauthenticated callers and uses exact-date attendance lookup.
     """
     student = _resolve_known_student(roll_no)
     roll_no = student["roll_no"]
+    target_date = parse_iso_date(date)
+    include_pii = is_admin_user(current_user)
 
-    target_date = date or datetime.now().date().strftime("%Y-%m-%d")
-
-    # Deterministic mapping of student roll number to stop based on hash
     student_hash = hash_student_id(roll_no)
     all_stops = _get_all_stops_cached(db)
     if not all_stops:
         raise HTTPException(status_code=404, detail="No stops found.")
 
-    stop_index = int(student_hash[:4], 16) % len(all_stops)
-    assigned_stop = all_stops[stop_index]
+    assigned_stop = dict(all_stops[int(student_hash[:4], 16) % len(all_stops)])
 
-    # Check whether an authoritative approved dispatch plan exists for this date
-    approved_plans = db.query(Plan).filter(Plan.date == target_date, Plan.slot == "morning").all()
+    approved_plans = (
+        db.query(Plan)
+        .filter(Plan.date == target_date, Plan.slot == "morning", Plan.status == "APPROVED")
+        .all()
+    )
     is_approved = len(approved_plans) > 0
     plan_status = "APPROVED" if is_approved else "PENDING_APPROVAL"
 
     matched_plan_route = None
-    if approved_plans:
-        for p in approved_plans:
-            try:
-                r_data = json.loads(p.route_json)
-                stops_in_route = [s.get("stop_id") for s in r_data.get("stops_detail", [])]
-                if assigned_stop.stop_id in stops_in_route or assigned_stop.name in r_data.get("stops_list", []):
-                    matched_plan_route = (p, r_data)
-                    break
-            except Exception:
-                continue
+    for p in approved_plans:
+        try:
+            r_data = json.loads(p.route_json)
+        except Exception as exc:
+            logger.warning("Corrupt route_json for plan_id=%s: %s", p.plan_id, exc)
+            continue
+        stops_in_route = [s.get("stop_id") for s in r_data.get("stops_detail", [])]
+        if assigned_stop["stop_id"] in stops_in_route or assigned_stop["name"] in r_data.get("stops_list", []):
+            matched_plan_route = (p, r_data)
+            break
 
-    # Default fallback mapping
     area_bus_mapping = {
         "AREA_A": ("BUS-02", DRIVERS_ROSTER[1]),
         "AREA_B": ("BUS-14", DRIVERS_ROSTER[3]),
@@ -481,46 +769,42 @@ def get_student_profile(
         "AREA_D": ("BUS-33", DRIVERS_ROSTER[7]),
         "AREA_E": ("BUS-45", DRIVERS_ROSTER[9]),
     }
-    fallback_code, fallback_driver = area_bus_mapping.get(assigned_stop.area_id, ("BUS-01", DRIVERS_ROSTER[0]))
+    fallback_code, fallback_driver = area_bus_mapping.get(assigned_stop["area_id"], ("BUS-01", DRIVERS_ROSTER[0]))
 
     if matched_plan_route:
         plan_obj, route_data = matched_plan_route
         bus_code = plan_obj.bus_id
-        driver = {
-            "name": route_data.get("driver_name") or fallback_driver["name"],
-            "phone": route_data.get("driver_phone") or fallback_driver["phone"],
-        }
+        driver_name = route_data.get("driver_name") or fallback_driver["name"]
+        driver_phone = route_data.get("driver_phone") or "N/A"
     else:
         bus_row = db.query(Bus).filter(Bus.bus_id == fallback_code).first()
         bus_code = fallback_code
-        driver = {
-            "name": (bus_row.driver_name if bus_row and bus_row.driver_name else fallback_driver["name"]),
-            "phone": (bus_row.driver_phone if bus_row and bus_row.driver_phone else fallback_driver["phone"]),
-        }
+        driver_name = bus_row.driver_name if (bus_row and bus_row.driver_name) else fallback_driver["name"]
+        driver_phone = bus_row.driver_phone if (bus_row and bus_row.driver_phone) else "N/A"
 
-    # Deterministic seat number between 1 and 55
+    if not include_pii:
+        driver_phone = mask_phone(driver_phone)
+
     seat_num = (int(student_hash[4:8], 16) % 52) + 1
 
-    # Check if student opted out for today — query persistent DB table
+    # Exact-date attendance lookup only (no cross-date contamination!)
     target_date_obj = datetime.strptime(target_date, "%Y-%m-%d").date()
-    roll_hash = hash_student_id(roll_no)
-    attendance = db.query(StudentAttendance).filter(
-        StudentAttendance.student_roll_hash == roll_hash,
-        StudentAttendance.travel_date == target_date_obj,
-    ).first()
-    if not attendance:
-        # Fallback to the latest record for this student if date not explicitly matched
-        attendance = db.query(StudentAttendance).filter(
-            StudentAttendance.student_roll_hash == roll_hash,
-        ).order_by(StudentAttendance.updated_at.desc()).first()
-    # Default to traveling if no explicit opt-out record exists
+    attendance = (
+        db.query(StudentAttendance)
+        .filter(
+            StudentAttendance.student_roll_hash == student_hash,
+            StudentAttendance.travel_date == target_date_obj,
+        )
+        .first()
+    )
     is_traveling = attendance.traveling_today if attendance else True
 
-    # Schedule the pickup backwards from the campus arrival using the actual corridor distance
-    campus_distance_km = round(4.5 + assigned_stop.sequence_order * 2.2, 1)
-    travel_minutes = int(round(
-        (campus_distance_km / settings.AVERAGE_BUS_SPEED_KMH) * 60
-    ))
+    # Real Haversine road-adjusted distance to campus depot
+    straight_km = haversine_distance(
+        assigned_stop["lat"], assigned_stop["lon"], settings.COLLEGE_DEPOT_LAT, settings.COLLEGE_DEPOT_LON
+    )
+    campus_distance_km = round(straight_km * settings.ROAD_DETOUR_INDEX, 1)
+    travel_minutes = int(round((campus_distance_km / max(settings.AVERAGE_BUS_SPEED_KMH, 1.0)) * 60))
     campus_arrival_dt = datetime.strptime(settings.FIRST_CLASS_ARRIVAL_TIME, "%H:%M")
     earliest_dt = datetime.strptime(settings.EARLIEST_ROUTE_DEPARTURE, "%H:%M")
 
@@ -528,39 +812,41 @@ def get_student_profile(
     if matched_plan_route:
         _, route_data = matched_plan_route
         for s in route_data.get("stops_detail", []):
-            if (s.get("stop_id") == assigned_stop.stop_id or s.get("name") == assigned_stop.name) and s.get("time"):
+            if (s.get("stop_id") == assigned_stop["stop_id"] or s.get("name") == assigned_stop["name"]) and s.get("time"):
                 try:
                     pickup_dt = datetime.strptime(s["time"], "%H:%M")
                     break
-                except Exception:
-                    pass
+                except ValueError as exc:
+                    logger.warning("Ignoring unparseable stop time '%s': %s", s.get("time"), exc)
 
     schedule_feasible = pickup_dt >= earliest_dt
     if not schedule_feasible:
         pickup_dt = earliest_dt
 
+    occupancy_pct: Optional[float] = None
     if matched_plan_route:
         _, route_data = matched_plan_route
-        allocated_riders = route_data.get("allocated_riders", 40)
-        bus_cap = route_data.get("capacity", settings.DEFAULT_BUS_CAPACITY)
+        allocated_riders = int(route_data.get("allocated_riders", 0))
+        bus_cap = max(int(route_data.get("capacity") or settings.DEFAULT_BUS_CAPACITY), 1)
         base_occ = round((allocated_riders / bus_cap) * 100, 1)
         occupancy_pct = base_occ if is_traveling else max(0.0, round(base_occ - (1.0 / bus_cap * 100), 1))
-    else:
-        occupancy_pct = 78 if is_traveling else 76
 
-    stop_dict = assigned_stop.to_dict()
-    stop_dict["campus_distance_km"] = campus_distance_km
+    assigned_stop["campus_distance_km"] = campus_distance_km
+    crowd_level = (
+        "LOW" if not is_traveling
+        else ("UNKNOWN" if occupancy_pct is None else ("HIGH" if occupancy_pct > 85 else ("MODERATE" if occupancy_pct > 70 else "LOW")))
+    )
 
     return {
         "student_roll": roll_no,
         "student_name": student["name"],
         "student_department": student["department"],
         "student_hash": student_hash[:12].upper(),
-        "academic_year": "2025-2026",
-        "assigned_stop": stop_dict,
+        "academic_year": _latest_academic_year(db),
+        "assigned_stop": assigned_stop,
         "assigned_bus_code": bus_code,
-        "driver_name": driver["name"],
-        "driver_phone": driver["phone"],
+        "driver_name": driver_name,
+        "driver_phone": driver_phone,
         "seat_number": f"Seat #{seat_num}",
         "seat_guarantee": "CONFIRMED_NO_STANDING",
         "is_approved_dispatch": is_approved,
@@ -573,71 +859,95 @@ def get_student_profile(
         "schedule_feasible": schedule_feasible,
         "traveling_today": is_traveling,
         "occupancy_pct": occupancy_pct,
-        "crowd_level": "LOW" if not is_traveling else ("HIGH" if occupancy_pct > 85 else "MODERATE"),
+        "crowd_level": crowd_level,
     }
+
 
 @router.post("/student-opt-out")
 def toggle_student_opt_out(
     payload: OptOutRequest,
     date: str = Query(default=None, description="Travel Date (YYYY-MM-DD)"),
     db: Session = Depends(get_db),
+    current_user: Optional[dict] = Depends(get_optional_user),
 ):
     """
-    Persistent real-time toggle for student daily travel preference.
-    Writes to the student_attendance database table so preferences survive restarts.
-
-    Scoped to the known roster: without this, any caller could flip the travel
-    flag for any of the 2,200 registered students by guessing roll numbers.
+    Persistent daily travel opt-in / opt-out toggle.
+    Requires authentication in production and handles concurrent inserts safely.
     """
+    if _IS_PRODUCTION and current_user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required to update travel attendance in production.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     student = _resolve_known_student(payload.student_roll)
     roll_no = student["roll_no"]
 
-    target_date_str = payload.date or date or datetime.now().date().isoformat()
+    target_date_str = parse_iso_date(payload.date or date)
     target_date_obj = datetime.strptime(target_date_str, "%Y-%m-%d").date()
     roll_hash = hash_student_id(roll_no)
     record_id = _attendance_record_id(roll_no, target_date_str)
 
-    # Upsert: update if exists, insert if new
-    attendance = db.query(StudentAttendance).filter(
-        StudentAttendance.id == record_id
-    ).first()
-
-    if attendance:
-        attendance.traveling_today = payload.traveling_today
-    else:
-        attendance = StudentAttendance(
-            id=record_id,
-            student_roll_hash=roll_hash,
-            travel_date=target_date_obj,
-            traveling_today=payload.traveling_today,
+    attendance = (
+        db.query(StudentAttendance)
+        .filter(
+            StudentAttendance.student_roll_hash == roll_hash,
+            StudentAttendance.travel_date == target_date_obj,
         )
-        db.add(attendance)
-
-    db.commit()
+        .first()
+    )
+    try:
+        if attendance:
+            attendance.traveling_today = payload.traveling_today
+        else:
+            attendance = StudentAttendance(
+                id=record_id,
+                student_roll_hash=roll_hash,
+                travel_date=target_date_obj,
+                traveling_today=payload.traveling_today,
+            )
+            db.add(attendance)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        attendance = (
+            db.query(StudentAttendance)
+            .filter(
+                StudentAttendance.student_roll_hash == roll_hash,
+                StudentAttendance.travel_date == target_date_obj,
+            )
+            .first()
+        )
+        if not attendance:
+            raise HTTPException(status_code=409, detail="Concurrent attendance update conflict. Please retry.")
+        attendance.traveling_today = payload.traveling_today
+        db.commit()
     db.refresh(attendance)
 
-    # Count opt-outs for today from DB
-    total_opt_outs = db.query(StudentAttendance).filter(
-        StudentAttendance.travel_date == target_date_obj,
-        StudentAttendance.traveling_today == False,  # noqa: E712
-    ).count()
+    total_opt_outs = (
+        db.query(StudentAttendance)
+        .filter(
+            StudentAttendance.travel_date == target_date_obj,
+            StudentAttendance.traveling_today == False,  # noqa: E712
+        )
+        .count()
+    )
 
-    # Check whether an approved dispatch plan already exists for this date.
-    # Daily preference updates are faithfully recorded, but existing locked plans are preserved.
-    approved_plan = db.query(Plan).filter(
-        Plan.date == target_date_str,
-        Plan.slot == "morning",
-        Plan.status == "APPROVED"
-    ).first()
+    approved_plan = (
+        db.query(Plan)
+        .filter(Plan.date == target_date_str, Plan.slot == "morning", Plan.status == "APPROVED")
+        .first()
+    )
     plan_locked = approved_plan is not None
 
     msg = (
         f"Seat re-confirmed for {roll_no}."
         if payload.traveling_today
-        else f"Absence recorded for {roll_no}. Seat released for peers."
+        else f"Absence recorded for {roll_no}. Seat released for peers on draft manifests."
     )
     if plan_locked:
-        msg += " (Notice: Active dispatch plan for today is approved and locked.)"
+        msg += " (Notice: Active dispatch plan for this date is approved and locked.)"
 
     return {
         "student_roll": roll_no,
@@ -649,54 +959,51 @@ def toggle_student_opt_out(
     }
 
 
-@router.get("/students/registrations", tags=["College & Student Workflows"])
+@router.get("/students/registrations", tags=["College & Student Workflows"], dependencies=[Depends(require_admin)])
 def list_student_registrations(
     area_id: Optional[str] = Query(None, description="Filter registrations by corridor zone"),
     stop_id: Optional[str] = Query(None, description="Filter registrations by specific stop ID"),
-    search: Optional[str] = Query(None, description="Search by stop name or masked ID"),
+    search: Optional[str] = Query(None, description="Search by stop name or stop ID"),
     page: int = Query(default=1, ge=1, description="Page number"),
     page_size: int = Query(default=50, ge=1, le=200, description="Items per page"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """
-    Retrieves authoritative student registrations mapped to transit stops and corridors.
-    Enforces student privacy by masking student SHA-256 hashes to prevent bulk PII exposure.
-    """
+    """Retrieves student registrations mapped to stops (requires transport officer/admin auth)."""
     query = db.query(
         Registration.reg_id,
         Registration.student_hash,
         Registration.stop_id,
         Registration.academic_year,
         Stop.name.label("stop_name"),
-        Stop.area_id.label("area_id")
+        Stop.area_id.label("area_id"),
     ).join(Stop, Registration.stop_id == Stop.stop_id)
 
     if area_id is not None:
-        query = query.filter(Stop.area_id == area_id)
+        query = query.filter(Stop.area_id == validate_area_id(area_id))
     if stop_id is not None:
-        query = query.filter(Registration.stop_id == stop_id)
-    if search:
-        term = f"%{search.strip().lower()}%"
+        query = query.filter(Registration.stop_id == stop_id.strip())
+    if search and search.strip():
+        term = f"%{escape_like(search.strip().lower())}%"
         query = query.filter(
-            func.lower(Stop.name).like(term) |
-            func.lower(Registration.stop_id).like(term)
+            func.lower(Stop.name).like(term, escape="\\")
+            | func.lower(Registration.stop_id).like(term, escape="\\")
         )
 
     total_count = query.count()
     offset = (page - 1) * page_size
     rows = query.order_by(Registration.reg_id).offset(offset).limit(page_size).all()
 
-    items = []
-    for r in rows:
-        masked_hash = f"{r.student_hash[:8].upper()}..."
-        items.append({
+    items = [
+        {
             "reg_id": r.reg_id,
-            "masked_student_id": masked_hash,
+            "masked_student_id": f"{r.student_hash[:6].upper()}***",
             "stop_id": r.stop_id,
             "stop_name": r.stop_name,
             "area_id": r.area_id,
-            "academic_year": r.academic_year or "2025-2026",
-        })
+            "academic_year": r.academic_year,
+        }
+        for r in rows
+    ]
 
     return {
         "total_registrations": total_count,
@@ -710,33 +1017,23 @@ def list_student_registrations(
 @router.get("/demand-summary", tags=["College & Student Workflows"])
 def get_demand_summary(
     date: str = Query(default=None, description="Forecast target date (YYYY-MM-DD)"),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """
-    Aggregates authoritative commuter demand, stop distribution, and registration volumes
-    across all transit zones.
-    """
-    target_date = date or datetime.now().date().strftime("%Y-%m-%d")
+    """Aggregates commuter demand, stop distribution, and registration volumes across zones."""
+    target_date = parse_iso_date(date)
+    cal_entry = db.query(Calendar).filter(Calendar.date == target_date).first()
+    is_exam = bool(cal_entry.exam_flag) if cal_entry else False
 
-    # 1. Total registrations per area
     reg_counts = dict(
         db.query(Stop.area_id, func.count(Registration.reg_id))
         .join(Registration, Stop.stop_id == Registration.stop_id)
         .group_by(Stop.area_id)
         .all()
     )
-
-    # 2. Stop counts per area
-    stop_counts = dict(
-        db.query(Stop.area_id, func.count(Stop.stop_id))
-        .group_by(Stop.area_id)
-        .all()
-    )
-
-    # 3. Active buses per area
+    stop_counts = dict(db.query(Stop.area_id, func.count(Stop.stop_id)).group_by(Stop.area_id).all())
     bus_counts = dict(
         db.query(Bus.default_area_id, func.count(Bus.bus_id))
-        .filter(Bus.is_active == True)
+        .filter(Bus.is_active == True)  # noqa: E712
         .group_by(Bus.default_area_id)
         .all()
     )
@@ -749,8 +1046,7 @@ def get_demand_summary(
         r_count = reg_counts.get(a_id, 0)
         s_count = stop_counts.get(a_id, 0)
         b_count = bus_counts.get(a_id, 0)
-        pred = forecaster.predict_for_date(target_date, a_id)
-
+        pred = forecaster.predict_for_date(target_date, a_id, exam_flag=is_exam)
         total_reg += r_count
         total_stops_count += s_count
         areas_summary.append({
@@ -759,7 +1055,7 @@ def get_demand_summary(
             "registered_commuters": r_count,
             "stops_count": s_count,
             "assigned_active_buses": b_count,
-            "baseline_buses": BASELINE_ALLOCATION.get(a_id, 10),
+            "baseline_buses": BASELINE_ALLOCATION.get(a_id, 0),
             "p50_demand": pred.get("p50_demand", 0),
             "p90_demand": pred.get("p90_demand", 0),
         })
@@ -774,43 +1070,34 @@ def get_demand_summary(
 
 
 # =====================================================================
-# SUGGESTIONS 1 & 2: ADMIN CSV UPLOAD, AUTO-GEOCODING & BENCHMARK
+# ADMIN CSV UPLOAD, AUTO-GEOCODING & BENCHMARK
 # =====================================================================
 
 CAMPUS_LAT = settings.COLLEGE_DEPOT_LAT
 CAMPUS_LNG = settings.COLLEGE_DEPOT_LON
 
+
 def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     R = 6371.0
     dlat = math.radians(lat2 - lat1)
     dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat / 2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2)**2
-    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-    return R * c
+    a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
+    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
 
 def geocode_stop_fallback(zone: str, stop_idx: int, campus_lat: float = CAMPUS_LAT, campus_lng: float = CAMPUS_LNG) -> tuple:
-    """
-    Suggestion 1: Auto-geocodes stop names lacking GPS coordinates by computing radial bearing
-    and realistic radial corridor distances from the active college campus depot.
-    """
     zone_upper = (zone or "AREA_A").upper()
-    zone_bearings = {
-        "AREA_A": 25.0,   # North corridor
-        "AREA_B": 95.0,   # East corridor
-        "AREA_C": 180.0,  # South corridor
-        "AREA_D": 270.0,  # West corridor
-        "AREA_E": 320.0,  # Central urban corridor
-    }
-    
+    zone_bearings = {"AREA_A": 25.0, "AREA_B": 95.0, "AREA_C": 180.0, "AREA_D": 270.0, "AREA_E": 320.0}
     base_bearing = zone_bearings.get(zone_upper, (stop_idx * 67.5) % 360.0)
-    jitter = ((stop_idx % 5) - 2) * 4.0
-    bearing = (base_bearing + jitter) % 360.0
+    bearing = (base_bearing + ((stop_idx % 5) - 2) * 4.0) % 360.0
     dist_km = 6.0 + ((stop_idx * 3.4) % 22.0)
-    
+    cos_lat = math.cos(math.radians(campus_lat))
+    if abs(cos_lat) < 1e-6:
+        cos_lat = 1e-6
     d_lat = (dist_km / 111.0) * math.cos(math.radians(bearing))
-    d_lng = (dist_km / (111.0 * math.cos(math.radians(campus_lat)))) * math.sin(math.radians(bearing))
-    
-    return round(campus_lat + d_lat, 6), round(campus_lng + d_lng, 6)
+    d_lng = (dist_km / (111.0 * cos_lat)) * math.sin(math.radians(bearing))
+    return round(max(-90.0, min(90.0, campus_lat + d_lat)), 6), round(max(-180.0, min(180.0, campus_lng + d_lng)), 6)
+
 
 SAMPLE_TEMPLATE_CSV = """stop_name,zone,student_count,suggested_bus_code,latitude,longitude
 Karudayampalayam Junction,AREA_A,28,BUS-01,10.9592,77.9482
@@ -828,90 +1115,139 @@ Paramathi Velur Four Roads,AREA_E,35,BUS-06,11.0250,78.0120
 Noyyal River Junction,AREA_E,20,BUS-06,11.0080,77.9650
 """
 
+
+def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
+    chunks = []
+    total = 0
+    while True:
+        chunk = upload.file.read(min(_CSV_CHUNK_SIZE, max_bytes + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size of {max_bytes // (1024 * 1024)}MB.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _route_distance_and_geometry(waypoints: list[tuple[float, float]], factor: float) -> tuple[float, list]:
+    route_km = 0.0
+    for i in range(len(waypoints) - 1):
+        route_km += haversine_distance(waypoints[i][0], waypoints[i][1], waypoints[i + 1][0], waypoints[i + 1][1])
+    route_km = round(route_km * factor, 1)
+    road_coords = road_geometry_service.get_road_geometry(waypoints)
+    return route_km, road_coords
+
+
 def parse_and_benchmark_csv(
     csv_text: str,
     campus_lat: float = CAMPUS_LAT,
     campus_lng: float = CAMPUS_LNG,
-    institution_name: str = "VSB Engineering College Karur"
+    institution_name: str = "VSB Engineering College Karur",
 ):
-    f = io.StringIO(csv_text.strip())
+    validated = validate_coords(campus_lat, campus_lng)
+    campus_lat, campus_lng = validated
+
     sample = csv_text[:1024]
-    delimiter = ','
-    if ';' in sample and sample.count(';') > sample.count(','):
-        delimiter = ';'
-    elif '\t' in sample and sample.count('\t') > sample.count(','):
-        delimiter = '\t'
-        
-    reader = csv.DictReader(f, delimiter=delimiter)
-    stops = []
-    auto_geocoded_count = 0
-    
-    raw_rows = list(reader)
+    delimiter = ","
+    if ";" in sample and sample.count(";") > sample.count(","):
+        delimiter = ";"
+    elif "\t" in sample and sample.count("\t") > sample.count(","):
+        delimiter = "\t"
+
+    reader = csv.DictReader(io.StringIO(csv_text.strip()), delimiter=delimiter)
+    raw_rows = []
+    for row in reader:
+        raw_rows.append(row)
+        if len(raw_rows) > _MAX_CSV_ROWS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"CSV exceeds maximum allowed limit of {_MAX_CSV_ROWS} rows.",
+            )
     if not raw_rows:
         raise HTTPException(status_code=400, detail="CSV file is empty or missing headers.")
-        
+
+    stops = []
+    auto_geocoded_count = 0
     for idx, row in enumerate(raw_rows):
         normalized = {k.strip().lower().replace(" ", "_"): (v.strip() if v else "") for k, v in row.items() if k}
-        
-        stop_name = (
-            normalized.get("stop_name") or
-            normalized.get("stop") or
-            normalized.get("name") or
-            normalized.get("location") or
-            f"Stop #{idx+1}"
+
+        stop_name = sanitize_csv_cell(
+            normalized.get("stop_name")
+            or normalized.get("stop")
+            or normalized.get("name")
+            or normalized.get("location")
+            or f"Stop #{idx + 1}"
         )
-        
-        zone = (
-            normalized.get("zone") or
-            normalized.get("area") or
-            normalized.get("area_id") or
-            "AREA_A"
+        zone = sanitize_csv_cell(
+            normalized.get("zone") or normalized.get("area") or normalized.get("area_id") or "AREA_A",
+            max_len=32,
         )
-        
         count_str = (
-            normalized.get("student_count") or
-            normalized.get("students") or
-            normalized.get("riders") or
-            normalized.get("passengers") or
-            normalized.get("count") or
-            "18"
+            normalized.get("student_count")
+            or normalized.get("students")
+            or normalized.get("riders")
+            or normalized.get("passengers")
+            or normalized.get("count")
+            or "18"
         )
         try:
-            student_count = max(1, int(float(count_str)))
+            parsed_count = float(count_str)
+            if not math.isfinite(parsed_count):
+                raise ValueError("non-finite")
+            student_count = max(1, min(10_000, int(parsed_count)))
         except ValueError:
-            student_count = 18
-            
-        suggested_bus = (
-            normalized.get("suggested_bus_code") or
-            normalized.get("suggested_bus") or
-            normalized.get("bus_code") or
-            normalized.get("bus") or
-            normalized.get("route") or
-            f"BUS-{(idx // 3) + 1:02d}"
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Row {idx + 1}: invalid student_count '{count_str}'.",
+            )
+
+        suggested_bus = sanitize_csv_cell(
+            normalized.get("suggested_bus_code")
+            or normalized.get("suggested_bus")
+            or normalized.get("bus_code")
+            or normalized.get("bus")
+            or normalized.get("route")
+            or f"BUS-{(idx // 3) + 1:02d}",
+            max_len=32,
         )
-        
-        # Suggestion 1: Geocoding check using college campus hub as origin
+
         lat_str = normalized.get("latitude") or normalized.get("lat")
         lng_str = normalized.get("longitude") or normalized.get("lng") or normalized.get("lon")
-        
         is_geocoded = False
         lat, lng = None, None
         if lat_str and lng_str:
             try:
-                lat = float(lat_str)
-                lng = float(lng_str)
-                if abs(lat) < 0.001 and abs(lng) < 0.001:
-                    lat, lng = None, None
+                cand_lat = float(lat_str)
+                cand_lng = float(lng_str)
             except ValueError:
-                lat, lng = None, None
-                
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Row {idx + 1}: invalid latitude/longitude values.",
+                )
+            if not (math.isfinite(cand_lat) and math.isfinite(cand_lng)):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Row {idx + 1}: coordinates must be finite numbers.",
+                )
+            if not (-90.0 <= cand_lat <= 90.0) or not (-180.0 <= cand_lng <= 180.0):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Row {idx + 1}: coordinates out of bounds.",
+                )
+            if abs(cand_lat) >= 0.001 or abs(cand_lng) >= 0.001:
+                lat, lng = cand_lat, cand_lng
+
         if lat is None or lng is None:
             lat, lng = geocode_stop_fallback(zone, idx, campus_lat=campus_lat, campus_lng=campus_lng)
             is_geocoded = True
             auto_geocoded_count += 1
-            
+
         stops.append({
-            "stop_id": f"IMP-{idx+1:03d}",
+            "stop_id": f"IMP-{idx + 1:03d}",
             "stop_name": stop_name,
             "zone": zone,
             "student_count": student_count,
@@ -921,45 +1257,26 @@ def parse_and_benchmark_csv(
             "auto_geocoded": is_geocoded,
         })
 
-    # Suggestion 2: Benchmark Comparison Calculation
-    # 1. Manual Static Routes Calculation
-    manual_groups = {}
+    standard_bus_capacity = settings.DEFAULT_BUS_CAPACITY
+
+    # 1. Manual routes
+    manual_groups: dict[str, list[dict]] = {}
     for st in stops:
-        b_code = st["suggested_bus_code"]
-        if b_code not in manual_groups:
-            manual_groups[b_code] = []
-        manual_groups[b_code].append(st)
-        
+        manual_groups.setdefault(st["suggested_bus_code"], []).append(st)
+
     manual_total_km = 0.0
     manual_standing = 0
     manual_overloaded_buses = 0
     manual_routes_summary = []
-    
-    standard_bus_capacity = settings.DEFAULT_BUS_CAPACITY
     for b_code, b_stops in manual_groups.items():
         riders = sum(s["student_count"] for s in b_stops)
         standing = max(0, riders - standard_bus_capacity)
         if standing > 0:
             manual_overloaded_buses += 1
         manual_standing += standing
-        
-        route_km = 0.0
-        cur_lat, cur_lng = campus_lat, campus_lng
-        waypoints = [(campus_lat, campus_lng)]
-        for s in b_stops:
-            route_km += haversine_distance(cur_lat, cur_lng, s["latitude"], s["longitude"])
-            cur_lat, cur_lng = s["latitude"], s["longitude"]
-            waypoints.append((s["latitude"], s["longitude"]))
-        route_km += haversine_distance(cur_lat, cur_lng, campus_lat, campus_lng)
-        waypoints.append((campus_lat, campus_lng))
-        
-        # Apply realistic road winding factor (1.28x Euclidean)
-        route_km = round(route_km * 1.28, 1)
+        waypoints = [(campus_lat, campus_lng)] + [(s["latitude"], s["longitude"]) for s in b_stops] + [(campus_lat, campus_lng)]
+        route_km, road_coords = _route_distance_and_geometry(waypoints, 1.28)
         manual_total_km += route_km
-        
-        # Fetch actual road geometry following the street network
-        road_coords = road_geometry_service.get_road_geometry(waypoints)
-        
         manual_routes_summary.append({
             "bus_code": b_code,
             "stops_count": len(b_stops),
@@ -974,25 +1291,14 @@ def parse_and_benchmark_csv(
     total_riders = sum(s["student_count"] for s in stops)
     manual_buses_count = len(manual_groups)
     manual_total_km = round(manual_total_km, 1)
-    
-    # 2. BUSify Rapid Benchmark Route Calculation (Resolves M-03 & ALLOC-004)
-    # NOTE (M-03): This route generator uses an angular polar-sweep clustering heuristic
-    # with a 1.28x road winding factor. It provides immediate (<100ms) synchronous client feedback
-    # during CSV uploads to benchmark potential vehicle savings, unlike the comprehensive
-    # OR-Tools CVRP solver used in the full daily manifest pipeline.
-    opt_bus_capacity = standard_bus_capacity
-    
-    def stop_angle(s):
-        return math.atan2(s["latitude"] - campus_lat, s["longitude"] - campus_lng)
-    
-    sorted_stops = sorted(stops, key=stop_angle)
-    
-    opt_routes = []
-    current_cluster = []
+
+    # 2. Polar-sweep rapid benchmark routes (honest standing & overload computation)
+    sorted_stops = sorted(stops, key=lambda s: math.atan2(s["latitude"] - campus_lat, s["longitude"] - campus_lng))
+    opt_routes: list[list[dict]] = []
+    current_cluster: list[dict] = []
     current_demand = 0
-    
     for s in sorted_stops:
-        if current_demand + s["student_count"] > opt_bus_capacity and current_cluster:
+        if current_demand + s["student_count"] > standard_bus_capacity and current_cluster:
             opt_routes.append(current_cluster)
             current_cluster = [s]
             current_demand = s["student_count"]
@@ -1001,65 +1307,52 @@ def parse_and_benchmark_csv(
             current_demand += s["student_count"]
     if current_cluster:
         opt_routes.append(current_cluster)
-        
-    opt_buses_count = len(opt_routes)
+
     opt_total_km = 0.0
+    opt_standing = 0
+    opt_overloaded_buses = 0
     opt_routes_summary = []
-    
     for r_i, r_stops in enumerate(opt_routes):
-        b_code = f"BUS-OPT-{r_i+1:02d}"
+        b_code = f"BUS-OPT-{r_i + 1:02d}"
         riders = sum(s["student_count"] for s in r_stops)
-        
-        ordered_stops = sorted(r_stops, key=lambda x: haversine_distance(campus_lat, campus_lng, x["latitude"], x["longitude"]), reverse=True)
-        
-        route_km = 0.0
-        cur_lat, cur_lng = campus_lat, campus_lng
-        waypoints = [(campus_lat, campus_lng)]
-        for s in ordered_stops:
-            route_km += haversine_distance(cur_lat, cur_lng, s["latitude"], s["longitude"])
-            cur_lat, cur_lng = s["latitude"], s["longitude"]
-            waypoints.append((s["latitude"], s["longitude"]))
-        route_km += haversine_distance(cur_lat, cur_lng, campus_lat, campus_lng)
-        waypoints.append((campus_lat, campus_lng))
-        
-        # Optimized corridor routing factor ~1.18x
-        route_km = round(route_km * 1.18, 1)
+        standing = max(0, riders - standard_bus_capacity)
+        if standing > 0:
+            opt_overloaded_buses += 1
+        opt_standing += standing
+        ordered_stops = sorted(
+            r_stops,
+            key=lambda x: haversine_distance(campus_lat, campus_lng, x["latitude"], x["longitude"]),
+            reverse=True,
+        )
+        waypoints = [(campus_lat, campus_lng)] + [(s["latitude"], s["longitude"]) for s in ordered_stops] + [(campus_lat, campus_lng)]
+        route_km, road_coords = _route_distance_and_geometry(waypoints, 1.18)
         opt_total_km += route_km
-        
-        road_coords = road_geometry_service.get_road_geometry(waypoints)
-        
         opt_routes_summary.append({
             "bus_code": b_code,
             "stops_count": len(ordered_stops),
             "riders": riders,
             "capacity": standard_bus_capacity,
-            "standing": 0,
+            "standing": standing,
             "distance_km": route_km,
-            "is_overloaded": False,
+            "is_overloaded": standing > 0,
             "road_geometry": road_coords,
         })
-        
+
+    opt_buses_count = len(opt_routes)
     opt_total_km = round(opt_total_km, 1)
-    
-    # Financial and Environmental Savings (resolves M-04 with documented formulas and cited factors)
-    # Assumptions:
-    # - 2 trips/day (morning pickup + evening drop) * 220 academic working days/year.
-    # - 3.8 km/L average transit bus fuel efficiency (standard college bus).
-    # - Rs. 94.5 / Liter commercial diesel rate in Tamil Nadu.
-    # - 2.68 kg CO2 emitted per Liter of diesel fuel combusted (IPCC conversion factor).
+
     km_saved_daily = max(0.0, round(manual_total_km - opt_total_km, 1))
     km_saved_pct = round((km_saved_daily / max(manual_total_km, 1.0)) * 100, 1)
-    
     annual_diesel_liters = round((km_saved_daily * 2 * 220) / 3.8, 0) if km_saved_daily > 0 else 0
     annual_savings_inr = round(annual_diesel_liters * 94.5, 0)
     co2_saved_kg = round(annual_diesel_liters * 2.68, 1)
-    
+
     return {
         "success": True,
         "total_stops_imported": len(stops),
         "auto_geocoded_count": auto_geocoded_count,
         "campus_origin": {
-            "name": institution_name,
+            "name": sanitize_csv_cell(institution_name),
             "campus_lat": campus_lat,
             "campus_lng": campus_lng,
         },
@@ -1078,8 +1371,8 @@ def parse_and_benchmark_csv(
                 "buses_used": opt_buses_count,
                 "total_distance_km": opt_total_km,
                 "total_riders": total_riders,
-                "standing_passengers": 0,
-                "overloaded_buses": 0,
+                "standing_passengers": opt_standing,
+                "overloaded_buses": opt_overloaded_buses,
                 "avg_utilization_pct": round(total_riders / max(opt_buses_count * standard_bus_capacity, 1) * 100, 1),
                 "routes": opt_routes_summary,
             },
@@ -1090,74 +1383,67 @@ def parse_and_benchmark_csv(
                 "annual_diesel_liters": int(annual_diesel_liters),
                 "annual_savings_inr": int(annual_savings_inr),
                 "annual_savings_formatted": f"Rs. {int(annual_savings_inr):,}",
-                "standing_reduced": manual_standing,
+                "standing_reduced": max(0, manual_standing - opt_standing),
                 "co2_saved_kg": co2_saved_kg,
-            }
-        }
+            },
+        },
     }
 
+
 class UploadStopsJsonPayload(BaseModel):
-    csv_text: str
-    campus_lat: Optional[float] = None
-    campus_lng: Optional[float] = None
-    institution_name: Optional[str] = None
+    csv_text: str = Field(..., max_length=_MAX_CSV_BYTES)
+    campus_lat: Optional[float] = Field(default=None, ge=-90.0, le=90.0)
+    campus_lng: Optional[float] = Field(default=None, ge=-180.0, le=180.0)
+    institution_name: Optional[str] = Field(default=None, max_length=128)
+
 
 @router.get("/template-csv")
 def download_stops_csv_template():
-    """Returns downloadable sample CSV template for the college admin."""
     return Response(
         content=SAMPLE_TEMPLATE_CSV,
         media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=college_stops_template.csv"}
+        headers={"Content-Disposition": "attachment; filename=college_stops_template.csv"},
     )
 
+
 @router.post("/upload-stops-csv", dependencies=[Depends(require_admin)])
-async def upload_stops_csv(
+def upload_stops_csv(
     file: Optional[UploadFile] = File(None),
     csv_text: Optional[str] = Form(None),
-    campus_lat: Optional[float] = Query(None),
-    campus_lng: Optional[float] = Query(None),
-    institution_name: Optional[str] = Query(None),
-    body: Optional[UploadStopsJsonPayload] = Body(None)
+    campus_lat: Optional[float] = Query(None, ge=-90.0, le=90.0),
+    campus_lng: Optional[float] = Query(None, ge=-180.0, le=180.0),
+    institution_name: Optional[str] = Query(None, max_length=128),
+    body: Optional[UploadStopsJsonPayload] = Body(None),
 ):
     """
-    Ingests stop records and passenger boarding demands from CSV/Excel.
-    Implements Suggestion 1 (auto-geocoding fallback anchored to active campus) and
-    Suggestion 2 (Manual vs. BUSify Optimized Comparative Benchmark with true road-following geometries).
+    Synchronous threadpool endpoint so blocking OSRM/requests calls do not stall the event loop.
+    Streams file upload with a hard byte cap before buffering into memory.
     """
-    content = ""
-    target_lat = campus_lat or CAMPUS_LAT
-    target_lng = campus_lng or CAMPUS_LNG
+    target_lat = campus_lat if campus_lat is not None else CAMPUS_LAT
+    target_lng = campus_lng if campus_lng is not None else CAMPUS_LNG
     target_name = institution_name or "VSB Engineering College Karur"
 
-    MAX_CSV_BYTES = 5 * 1024 * 1024  # 5MB payload cap to prevent memory DOS
-
     if file is not None:
-        raw_bytes = await file.read()
-        if len(raw_bytes) > MAX_CSV_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Uploaded file exceeds maximum allowed size of {MAX_CSV_BYTES // (1024*1024)}MB."
-            )
+        raw_bytes = _read_upload_bounded(file, _MAX_CSV_BYTES)
         filename_lower = (file.filename or "").lower()
-        if filename_lower.endswith(".xlsx") or filename_lower.endswith(".xls") or raw_bytes.startswith(b"PK\x03\x04"):
+        if filename_lower.endswith((".xlsx", ".xls")) or raw_bytes.startswith(b"PK\x03\x04"):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Excel binary workbook (.xlsx/.xls) is not supported directly. Please export or save your workbook as a CSV (.csv) or tab-delimited text (.txt) file before uploading."
+                detail="Excel binary workbook (.xlsx/.xls) is not supported directly. Please export as CSV (.csv).",
             )
         content = raw_bytes.decode("utf-8", errors="replace")
     elif csv_text is not None and csv_text.strip():
-        if len(csv_text.encode("utf-8")) > MAX_CSV_BYTES:
+        if len(csv_text.encode("utf-8")) > _MAX_CSV_BYTES:
             raise HTTPException(
                 status_code=413,
-                detail=f"Submitted CSV text exceeds maximum allowed size of {MAX_CSV_BYTES // (1024*1024)}MB."
+                detail=f"Submitted CSV text exceeds maximum allowed size of {_MAX_CSV_BYTES // (1024 * 1024)}MB.",
             )
         content = csv_text
     elif body is not None and body.csv_text.strip():
-        if len(body.csv_text.encode("utf-8")) > MAX_CSV_BYTES:
+        if len(body.csv_text.encode("utf-8")) > _MAX_CSV_BYTES:
             raise HTTPException(
                 status_code=413,
-                detail=f"Submitted CSV text exceeds maximum allowed size of {MAX_CSV_BYTES // (1024*1024)}MB."
+                detail=f"Submitted CSV text exceeds maximum allowed size of {_MAX_CSV_BYTES // (1024 * 1024)}MB.",
             )
         content = body.csv_text
         if body.campus_lat is not None:
@@ -1168,12 +1454,17 @@ async def upload_stops_csv(
             target_name = body.institution_name
     else:
         content = SAMPLE_TEMPLATE_CSV
-        
-    invalidate_stops_cache()
-    return parse_and_benchmark_csv(
-        content,
-        campus_lat=target_lat,
-        campus_lng=target_lng,
-        institution_name=target_name
-    )
 
+    try:
+        return parse_and_benchmark_csv(
+            content,
+            campus_lat=target_lat,
+            campus_lng=target_lng,
+            institution_name=target_name,
+        )
+    except RuntimeError as exc:
+        logger.error("Routing engine unavailable during CSV benchmark: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Routing engine (OSRM) is temporarily unavailable. Please retry shortly.",
+        )

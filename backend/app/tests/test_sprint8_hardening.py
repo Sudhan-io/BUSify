@@ -13,6 +13,7 @@ Covers:
 import threading
 import pytest
 from datetime import timezone
+from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend.app.main import app
@@ -20,10 +21,7 @@ from backend.app.config import Settings
 from backend.app.models.plan import Plan
 from backend.app.api.routes_simulation import _simulation_lock
 
-
-@pytest.fixture
-def client():
-    return TestClient(app)
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 # ─── L-01: Security Headers & CSP ─────────────────────────────────────────────
@@ -50,7 +48,7 @@ def test_security_headers_on_root_endpoint(client):
 
 # ─── SEC-003: Concurrency Guard on /api/simulate ─────────────────────────────
 
-def test_simulation_concurrency_lock_returns_429(client):
+def test_simulation_concurrency_lock_returns_429(client, admin_headers):
     """Verify that concurrent simulation requests receive HTTP 429 Too Many Requests."""
     # Simulate an active ongoing simulation holding the lock
     acquired = _simulation_lock.acquire(blocking=False)
@@ -58,14 +56,14 @@ def test_simulation_concurrency_lock_returns_429(client):
 
     try:
         # A concurrent request should immediately be rejected with 429
-        response = client.post("/api/simulate", json={"sample_days": 1})
+        response = client.post("/api/simulate", json={"sample_days": 1}, headers=admin_headers)
         assert response.status_code == 429
         assert "already running" in response.json().get("detail", "").lower()
     finally:
         _simulation_lock.release()
 
     # Once lock is freed, simulation executes normally
-    response = client.post("/api/simulate", json={"sample_days": 1})
+    response = client.post("/api/simulate", json={"sample_days": 1}, headers=admin_headers)
     assert response.status_code == 200
     assert response.json().get("status") == "SUCCESS"
 
@@ -102,7 +100,7 @@ def test_production_rejects_wildcard_cors():
 
 def test_production_rejects_weak_jwt_secret():
     """Verify Settings raises ValueError in production if JWT_SECRET is trivial or short."""
-    with pytest.raises(ValueError, match="JWT_SECRET must be set and contain at least 32 characters"):
+    with pytest.raises(ValueError, match="JWT_SECRET must be set.*at least 32 characters"):
         Settings(
             ENVIRONMENT="production",
             DATABASE_URL="postgresql://user:pass@localhost:5432/busify",
@@ -111,6 +109,7 @@ def test_production_rejects_weak_jwt_secret():
             TRANSPORT_OFFICER_PASSWORD="ComplexPassword123!",
             ADMIN_PASSWORD="ComplexPassword123!",
             CORS_ALLOWED_ORIGINS="https://busify.college.edu",
+            OSRM_BASE_URL="https://osrm.busify.college.edu",
         )
 
 
@@ -124,6 +123,7 @@ def test_production_accepts_valid_configuration():
         TRANSPORT_OFFICER_PASSWORD="ComplexPassword123!",
         ADMIN_PASSWORD="ComplexPassword123!",
         CORS_ALLOWED_ORIGINS="https://busify.college.edu",
+        OSRM_BASE_URL="https://osrm.busify.college.edu",
     )
     assert prod_settings.ENVIRONMENT == "production"
 
@@ -142,35 +142,31 @@ def test_plan_created_at_timezone():
 
 def test_accessibility_attributes_present_in_source():
     """Verify that dialog roles and focus styles are embedded in frontend source."""
-    with open("frontend/src/components/Navbar.jsx", "r", encoding="utf-8") as f:
-        navbar_src = f.read()
+    navbar_src = (REPO_ROOT / "frontend/src/components/Navbar.jsx").read_text(encoding="utf-8")
     assert 'role="dialog"' in navbar_src
     assert 'aria-modal="true"' in navbar_src
     assert 'id="register-college-title"' in navbar_src
     assert 'htmlFor="inst-name"' in navbar_src
 
-    with open("frontend/src/pages/office/FleetAndDrivers.jsx", "r", encoding="utf-8") as f:
-        fleet_src = f.read()
+    fleet_src = (REPO_ROOT / "frontend/src/pages/office/FleetAndDrivers.jsx").read_text(encoding="utf-8")
     assert 'role="dialog"' in fleet_src
     assert 'aria-modal="true"' in fleet_src
     assert 'id="bus-modal-title"' in fleet_src
     assert 'htmlFor="bus-code-input"' in fleet_src
 
-    with open("frontend/src/index.css", "r", encoding="utf-8") as f:
-        css_src = f.read()
+    css_src = (REPO_ROOT / "frontend/src/index.css").read_text(encoding="utf-8")
     assert ":focus-visible" in css_src
 
 
 def test_docker_and_requirements_consistency():
     """Verify M-05, M-06, and M-07 requirements and path consistency."""
-    with open("backend/Dockerfile", "r", encoding="utf-8") as f:
-        b_df = f.read()
+    b_df = (REPO_ROOT / "backend/Dockerfile").read_text(encoding="utf-8")
     assert "/app/data/busify.db" in b_df
 
-    with open("frontend/Dockerfile", "r", encoding="utf-8") as f:
-        f_df = f.read()
+    f_df = (REPO_ROOT / "frontend/Dockerfile").read_text(encoding="utf-8")
     assert "VITE_API_BASE_URL" in f_df
     assert "VITE_API_URL" in f_df
 
-    with open("requirements.txt", "r", encoding="utf-8") as f1, open("backend/requirements.txt", "r", encoding="utf-8") as f2:
-        assert f1.read() == f2.read(), "backend/requirements.txt is out of sync with root requirements.txt"
+    req_root = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    req_backend = (REPO_ROOT / "backend/requirements.txt").read_text(encoding="utf-8")
+    assert req_root == req_backend, "backend/requirements.txt is out of sync with root requirements.txt"

@@ -60,7 +60,7 @@ flowchart TD
     subgraph Server["Backend API (FastAPI + Python 3.12)"]
         MW["Security Middleware\n(CSP, Frames, Concurrency)"]
         Auth["JWT Authentication\n(HS256 Bearer Token)"]
-        Routes_API["REST Endpoints\n(31 Operations)"]
+        Routes_API["REST Endpoints\n(33 Operations / 27 Paths)"]
     end
 
     subgraph Intelligence["Optimization & ML Engines"]
@@ -148,12 +148,12 @@ cp .env.example .env
 # On Windows PowerShell:
 Copy-Item .env.example .env
 ```
-Open `.env` and verify the development secrets. In development, default fallback values operate out of the box.
+Open `.env` and set **all four required security variables** (`JWT_SECRET`, `STUDENT_HASH_SALT`, `TRANSPORT_OFFICER_PASSWORD`, `ADMIN_PASSWORD`). None of these four have built-in defaults — the backend fails fast at startup with a Pydantic `ValidationError` if any is missing. See `.env.example` for generation commands.
 
 ### Step 3: Backend Setup
 ```bash
-# Install pinned dependencies
-python -m pip install -r requirements.txt
+# Install pinned production dependencies (plus dev/test deps for running pytest)
+python -m pip install -r requirements.txt -r requirements-dev.txt
 
 # Bootstrap clean synthetic demonstration dataset
 python -m backend.app.core.data.synthetic_generator
@@ -211,37 +211,47 @@ A GitHub Actions CI workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.
 
 ## 8. REST API Overview
 
-The backend exposes 31 REST API operations grouped by functional domain:
+The backend exposes **33 REST API operations across 27 paths** grouped by functional domain:
 
 | Domain | Method & Endpoint | Auth Required | Purpose |
 |:---|:---|:---:|:---|
 | **System** | `GET /` | No | Operational status and platform metadata |
-| | `GET /api/health` | No | Database connectivity and fleet configuration |
-| **Authentication** | `POST /api/auth/token` | No | Exchange officer credentials for JWT bearer token |
+| | `GET /api/health` | No | Minimal liveness/DB probe (`{"status": "ok"}` / `503` `{"status": "error"}`) |
+| **Authentication** | `POST /api/auth/token` | No (Rate-Limited) | Exchange officer/admin credentials for JWT bearer token (`10/60s` per IP → `429`) |
+| | `POST /api/auth/logout` | **Yes** (`require_auth`) | Revoke current JWT `jti` immediately |
 | **Institutions** | `GET /api/institutions` | No | List registered college campuses |
-| | `POST /api/institutions` | **Yes** (Officer) | Register new campus depot coordinates and fleet size |
-| | `GET /api/institutions/active` | No | Get currently active institution |
-| | `POST /api/institutions/active` | **Yes** (Officer) | Switch globally active campus context |
+| | `POST /api/institutions` | **Yes** (`admin` only) | Register new campus depot (`201 Created`; `409` on duplicate) |
+| | `GET /api/institutions/active` | No | Get currently active institution (`404` when empty) |
+| | `POST /api/institutions/active` | **Yes** (`admin` only) | Atomically switch globally active campus context |
+| | `GET /api/institutions/districts` | No | List supported districts and campus presets |
 | **Stops & Network** | `GET /api/stops` | No | List designated stops with coordinates and zones |
-| | `POST /api/stops` | **Yes** (Officer) | Create new transit stop |
-| | `PUT /api/stops/{stop_id}` | **Yes** (Officer) | Update stop name, location, or corridor |
-| | `DELETE /api/stops/{stop_id}` | **Yes** (Officer) | Remove transit stop |
-| **Fleet & Drivers** | `GET /api/buses` | No | List fleet vehicles with filters |
-| | `POST /api/buses` | **Yes** (Officer) | Register new bus and assigned driver |
-| | `PUT /api/buses/{bus_id}` | **Yes** (Officer) | Update bus capacity, driver, or route description |
-| | `DELETE /api/buses/{bus_id}` | **Yes** (Officer) | Decommission bus from active fleet |
-| | `GET /api/buses/drivers` | No | List driver roster and phone contacts |
+| | `POST /api/stops` | **Yes** (`require_admin`) | Create new transit stop |
+| | `PUT /api/stops/{stop_id}` | **Yes** (`require_admin`) | Update stop name, location, or corridor |
+| | `DELETE /api/stops/{stop_id}` | **Yes** (`require_admin`) | Remove transit stop (`409` if referenced by registrations/demand) |
+| **Fleet & Drivers** | `GET /api/buses` | Optional (`driver_phone` masked unauth) | List fleet vehicles with filters (`******XXXX` phone masking unauth) |
+| | `POST /api/buses` | **Yes** (`require_admin`) | Register new bus and assigned driver |
+| | `PUT /api/buses/{bus_id}` | **Yes** (`require_admin`) | Update bus capacity, driver, or route description |
+| | `DELETE /api/buses/{bus_id}` | **Yes** (`require_admin`) | Decommission bus from active fleet |
+| | `GET /api/buses/drivers` | **Yes** (`require_admin`) | List driver roster and full phone contacts |
 | **Planning & Dispatch** | `GET /api/forecast` | No | Compute LightGBM demand forecast quantiles |
 | | `GET /api/allocation` | No | Solve CP-SAT macro bus allocation |
 | | `GET /api/routes` | No | Solve CVRP micro routes with reverse arrival times |
-| | `GET /api/workflow/operational-manifest` | No | Daily dispatch manifest with seating equity index |
-| | `POST /api/workflow/plan/approve` | **Yes** (Officer) | Persist approved daily dispatch plan atomically |
+| | `GET /api/crowding` | No | Predicted crowding advisory for a bus and date |
+| | `GET /api/workflow/demand-summary` | No | Aggregated corridor demand summary for planning UI |
+| | `GET /api/workflow/operational-manifest` | Optional (`driver_phone` masked unauth) | Daily dispatch manifest (persisted approved routes when matching date/slot/scenario) |
+| | `POST /api/workflow/plan/approve` | **Yes** (`require_admin`) | Persist approved daily dispatch plan (`409` unless `force_override=true`) |
 | | `GET /api/workflow/plan/status` | No | Query approval state for a given date and scenario |
-| **Student Commuter** | `GET /api/workflow/student-profile` | No | Student boarding pass details (404 on unknown roll) |
-| | `POST /api/workflow/student-opt-out` | No | Submit student attendance opt-out / reconfirmation |
-| **Simulation** | `POST /api/simulate` | No (Rate-Limited) | Backtest simulator with concurrency lock (HTTP 429) |
+| **Student Commuter** | `GET /api/workflow/students` | **Yes** (`require_admin`) | List demo student commuter directory |
+| | `GET /api/workflow/students/registrations` | **Yes** (`require_admin`) | List anonymized stop registration mappings |
+| | `GET /api/workflow/student-profile` | Optional (`driver_phone` masked unauth) | Student boarding pass details for valid roster roll (`404` on unknown roll) |
+| | `POST /api/workflow/student-opt-out` | **Yes in prod** (open in dev/test) | Submit student attendance opt-out / reconfirmation |
+| **Simulation** | `POST /api/simulate` | **Yes** (`require_admin`) | Backtest simulator with concurrency lock (`429`); `404` on `NO_DATA`, `422` on `ERROR` |
 | **Data Ingestion** | `GET /api/workflow/template-csv` | No | Download sample spreadsheet import template |
-| | `POST /api/workflow/upload-stops-csv` | **Yes** (Officer) | Ingest stops spreadsheet with radial geocoding |
+| | `POST /api/workflow/upload-stops-csv` | **Yes** (`require_admin`) | Ingest stops spreadsheet (`5 MB` / `500` row caps) with radial geocoding |
+
+> **Docs endpoints in production:** `/docs`, `/redoc`, and `/openapi.json` are automatically disabled when `ENVIRONMENT=production`.
+>
+> **Role tiers:** `require_auth` accepts any valid non-revoked JWT; `require_admin` accepts `admin` or `transport_officer`; `require_super_admin` (`admin` only) is required for `POST /api/institutions` and `POST /api/institutions/active`.
 
 ---
 
@@ -250,18 +260,20 @@ The backend exposes 31 REST API operations grouped by functional domain:
 BUSify follows strict security and configuration hygiene:
 
 ### Mandatory Environment Variables
-- `JWT_SECRET`: HS256 signing secret for authentication tokens. (In production: must be $\ge 32$ high-entropy characters).
-- `STUDENT_HASH_SALT`: HMAC salt for anonymizing student roll numbers before persistence.
-- `ADMIN_PASSWORD` & `TRANSPORT_OFFICER_PASSWORD`: Passwords for administrative authentication.
-- `DATABASE_URL`: SQLAlchemy connection URI (`sqlite:///./busify.db` for local dev; `postgresql://...` for production).
+- `JWT_SECRET`: HS256 signing secret for authentication tokens. (Required; in production: $\ge 32$ high-entropy, non-placeholder characters).
+- `STUDENT_HASH_SALT`: Secret key used for deterministic **HMAC-SHA256** (`hmac.new(..., hashlib.sha256)`) anonymization of student roll numbers in `backend/app/core/data/anonymizer.py`. (Required; in production: $\ge 32$ non-placeholder characters).
+- `ADMIN_PASSWORD` & `TRANSPORT_OFFICER_PASSWORD`: Passwords for administrative authentication. (Required; in production: $\ge 8$ chars, non-default, non-placeholder).
+- `DATABASE_URL`: SQLAlchemy connection URI (`sqlite:///./busify.db` for local dev; PostgreSQL required when `ENVIRONMENT=production`).
 - `CORS_ALLOWED_ORIGINS`: Comma-separated allowed frontend origins. (In production: wildcards `*` are rejected).
+- `ENVIRONMENT`: `production` (default in `docker-compose.yml` and `.env.example`), `development`, or `testing`.
 
 ### Production Guard (`Settings` Validator)
 When `ENVIRONMENT=production` is configured in `backend/app/config.py`, the application automatically fails at startup if:
-1. `DATABASE_URL` uses SQLite instead of a production relational database.
-2. `JWT_SECRET` is shorter than 32 characters or uses known default values.
+1. `DATABASE_URL` uses SQLite instead of a production relational database (e.g., PostgreSQL).
+2. `JWT_SECRET` or `STUDENT_HASH_SALT` is shorter than 32 characters, trivial, or contains placeholder markers.
 3. `CORS_ALLOWED_ORIGINS` contains `*`.
-4. Administrative passwords are shorter than 8 characters.
+4. Administrative or officer passwords are shorter than 8 characters, trivial, or placeholders.
+5. `OSRM_BASE_URL` points to the plaintext public `http://router.project-osrm.org` demo server.
 
 ---
 
@@ -279,13 +291,14 @@ BUSify/
 │       ├── main.py              # FastAPI application & security middleware
 │       ├── config.py            # Pydantic Settings & production validation
 │       ├── database.py          # SQLAlchemy engine & SQLite pragmas
-│       ├── api/                 # REST route controllers (31 operations)
+│       ├── api/                 # REST route controllers (33 operations / 27 paths)
 │       ├── auth/                # JWT bearer authentication & token routes
 │       ├── core/
-│       │   ├── algorithms/      # LightGBM forecast & CP-SAT allocation
+│       │   ├── allocation/      # OR-Tools CP-SAT fleet allocation & equity metrics
+│       │   ├── forecasting/     # LightGBM quantile demand forecasting & disaggregation
 │       │   ├── routing/         # OR-Tools CVRP solver & OSRM client
 │       │   ├── simulation/      # Backtest transit simulator
-│       │   └── data/            # Synthetic generator & anonymizer
+│       │   └── data/            # Synthetic generator & HMAC-SHA256 anonymizer
 │       ├── models/              # SQLAlchemy relational models
 │       ├── schemas/             # Pydantic request & response schemas
 │       └── tests/               # Pytest automated regression suite (122 tests)
@@ -309,8 +322,9 @@ BUSify/
 │   ├── DATA_DICTIONARY.md       # Relational database table schemas
 │   ├── MODULES.md               # Software module deep-dives
 │   └── remediation/             # Sprints 0–8 documentation & audit trail
-├── requirements.txt             # Root pinned Python dependencies
-├── docker-compose.yml           # Multi-container orchestration (Backend + OSRM)
+├── requirements.txt             # Root pinned Python production dependencies
+├── requirements-dev.txt         # Python test/dev dependencies (pytest, httpx)
+├── docker-compose.yml           # Multi-container orchestration (OSRM + Backend + Nginx)
 └── README.md                    # Public project documentation
 ```
 
@@ -322,7 +336,7 @@ All 8 remediation sprints planned in [`docs/remediation/MASTER_PLAN.md`](docs/re
 
 | Sprint | Focus Area | Status | Verified Deliverable |
 |:---|:---|:---:|:---|
-| **Sprint-0** | Baseline & Cleanup | **DONE** | Removed hardcoded KPI fallbacks; added loading skeletons and error banners. |
+| **Sprint-0** | Baseline & Cleanup | **DONE** | Added loading skeletons and error banners; removed primary overview KPI fallbacks (remaining legacy UI fallbacks tracked in audit). |
 | **Sprint-1** | App Shell & Routing | **DONE** | Extracted monolithic dashboard into 7 distinct routes with `react-router-dom`. |
 | **Sprint-2** | Data Integrity | **DONE** | Database-persisted `institutions` table, canonical coordinates, seating equity metrics. |
 | **Sprint-3** | Daily Planning | **DONE** | 4-step allocation flow with LightGBM forecast, CP-SAT allocation, and CVRP routing. |

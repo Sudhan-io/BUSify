@@ -53,16 +53,6 @@ button, input, textarea, select {
   outline-offset: 2px;
 }
 
-button:focus-visible,
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible,
-a:focus-visible {
-  outline: 2px solid var(--coral);
-  outline-offset: 2px;
-}
-
-
 button {
   cursor: pointer;
 }
@@ -84,12 +74,13 @@ a {
    TOPBAR NAVIGATION
    ============================================================================== */
 .topbar {
-  height: 74px;
-  padding: 0 4vw;
+  min-height: 74px;
+  padding: 12px 4vw;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 32px;
+  gap: 12px 24px;
   border-bottom: 1px solid var(--line);
   background: rgba(247, 248, 245, 0.94);
   position: sticky;
@@ -97,6 +88,45 @@ a {
   z-index: 40;
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
+}
+
+@media (max-width: 1024px) {
+  .topbar {
+    justify-content: space-between;
+    gap: 10px 16px;
+  }
+
+  .hero {
+    flex-direction: column;
+    gap: 20px;
+  }
+
+  .hero-note {
+    min-width: 0;
+    width: 100%;
+    border-left: none;
+    border-top: 1px solid var(--ink);
+    padding-left: 0;
+    padding-top: 14px;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    padding: 10px 16px;
+  }
+
+  .role-tabs {
+    width: 100%;
+    justify-content: center;
+    order: 3;
+  }
+
+  .role-tab {
+    flex: 1;
+    justify-content: center;
+    padding: 6px 10px;
+  }
 }
 
 .brand {

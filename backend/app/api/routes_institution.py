@@ -1,23 +1,31 @@
-from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query
+import logging
+import uuid
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-from backend.app.auth.auth_service import require_admin
+from backend.app.api.validators import escape_like
+from backend.app.auth.auth_service import require_super_admin
 from backend.app.database import get_db
-from backend.app.models.institution import Institution, seed_default_institutions
+from backend.app.models.institution import Institution
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/institutions", tags=["Multi-Institution & Campus Scalability"])
 
+
 class CorridorDefinition(BaseModel):
-    id: str
-    name: str
-    bearing_deg: float
+    id: str = Field(..., min_length=1, max_length=32)
+    name: str = Field(..., min_length=1, max_length=128)
+    bearing_deg: float = Field(..., ge=0.0, lt=360.0)
+
 
 class InstitutionCreateRequest(BaseModel):
     name: str = Field(..., min_length=2, max_length=128, description="College or University Name")
-    campus_code: Optional[str] = Field(None, max_length=32, description="Short code e.g. VSBEC")
+    campus_code: Optional[str] = Field(None, min_length=1, max_length=32, description="Short code e.g. VSBEC")
     city: str = Field(..., min_length=2, max_length=64, description="Campus City or Town")
     district: str = Field(default="Karur", max_length=64, description="Administrative District")
     state: str = Field(default="Tamil Nadu", max_length=64, description="State")
@@ -27,142 +35,150 @@ class InstitutionCreateRequest(BaseModel):
     total_fleet_size: int = Field(default=45, ge=1, le=500, description="Number of buses in college fleet")
     default_capacity: int = Field(default=55, ge=10, le=100, description="Seats per bus")
 
+
 class SetActiveInstitutionRequest(BaseModel):
-    institution_id: str
+    institution_id: str = Field(..., min_length=1, max_length=64)
+
 
 @router.get("/districts")
 def list_districts(db: Session = Depends(get_db)):
     """Returns the list of unique districts represented in the database."""
-    seed_default_institutions(db)
     district_rows = db.query(Institution.district).filter(Institution.district.isnot(None)).distinct().all()
-    districts = sorted(list(set(row[0] for row in district_rows if row[0])))
-    if not districts:
-        districts = ["Karur"]
+    districts = sorted({row[0] for row in district_rows if row[0]})
     return {
         "districts": ["All Districts"] + districts,
-        "total_districts": len(districts)
+        "total_districts": len(districts),
     }
+
 
 @router.get("")
 def list_institutions(
     district: Optional[str] = Query(default=None, description="Filter by administrative district"),
     search: Optional[str] = Query(default=None, description="Search by college name, code, or city"),
-    db: Session = Depends(get_db)
+    limit: Optional[int] = Query(default=None, ge=1, le=500, description="Optional max rows"),
+    offset: int = Query(default=0, ge=0, description="Pagination offset"),
+    db: Session = Depends(get_db),
 ):
-    """
-    Returns registered college transit networks from database with support for
-    district filtering and text search. Resolves SEC-001 by persisting state.
-    """
-    seed_default_institutions(db)
+    """Returns registered college transit networks from database."""
     query = db.query(Institution)
 
     if district and district != "All Districts":
         query = query.filter(func.lower(Institution.district) == district.strip().lower())
 
     if search and search.strip():
-        q = f"%{search.strip().lower()}%"
+        q = f"%{escape_like(search.strip().lower())}%"
         query = query.filter(
-            func.lower(Institution.name).like(q)
-            | func.lower(Institution.campus_code).like(q)
-            | func.lower(Institution.city).like(q)
-            | func.lower(Institution.district).like(q)
+            func.lower(Institution.name).like(q, escape="\\")
+            | func.lower(Institution.campus_code).like(q, escape="\\")
+            | func.lower(Institution.city).like(q, escape="\\")
+            | func.lower(Institution.district).like(q, escape="\\")
         )
 
+    query = query.order_by(Institution.id).offset(offset)
+    if limit is not None:
+        query = query.limit(limit)
     records = query.all()
     institutions = [inst.to_dict() for inst in records]
     return {
         "total_institutions": len(institutions),
-        "institutions": institutions
+        "institutions": institutions,
     }
+
 
 @router.get("/active")
 def get_active_institution(db: Session = Depends(get_db)):
     """Returns the currently active college campus profile from database."""
-    seed_default_institutions(db)
-    active = db.query(Institution).filter(Institution.is_active == True).first()
+    active = db.query(Institution).filter(Institution.is_active == True).first()  # noqa: E712
     if not active:
-        active = db.query(Institution).first()
+        active = db.query(Institution).order_by(Institution.id).first()
     if not active:
-        active = seed_default_institutions(db)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No institutions registered in database.",
+        )
     return active.to_dict()
 
-@router.post("/active", dependencies=[Depends(require_admin)])
+
+@router.post("/active", dependencies=[Depends(require_super_admin)])
 def set_active_institution(payload: SetActiveInstitutionRequest, db: Session = Depends(get_db)):
-    """Switches the active college across the platform in persistent DB storage."""
-    seed_default_institutions(db)
-    target = db.query(Institution).filter(Institution.id == payload.institution_id).first()
+    """Switches the active college across the platform (System Administrator only)."""
+    target_id = payload.institution_id.strip()
+    target = db.query(Institution).filter(Institution.id == target_id).first()
     if not target:
-        raise HTTPException(status_code=404, detail=f"Institution '{payload.institution_id}' not found.")
+        raise HTTPException(status_code=404, detail=f"Institution '{target_id}' not found.")
 
     try:
-        # Set all inactive, then activate target
-        db.query(Institution).update({Institution.is_active: False})
+        db.query(Institution).update({Institution.is_active: False}, synchronize_session=False)
         target.is_active = True
         db.commit()
         db.refresh(target)
-    except Exception as err:
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to update active institution: {str(err)}")
+        logger.error("Failed to switch active institution to %s: %s", target_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update active institution.",
+        )
 
     return {
         "success": True,
         "message": f"Activated campus: {target.name} ({target.city})",
-        "active_institution": target.to_dict()
+        "active_institution": target.to_dict(),
     }
 
-@router.post("", dependencies=[Depends(require_admin)])
-def create_institution(payload: InstitutionCreateRequest, db: Session = Depends(get_db)):
-    """
-    Registers a new college or university campus and persists it to the institutions table.
-    Dynamically initializes transit depot coordinates and corridor geometries.
-    """
-    seed_default_institutions(db)
-    slug_base = "".join(c for c in payload.name if c.isalnum()).upper()[:12]
-    count = db.query(Institution).count()
-    new_id = f"INST_{slug_base}_{count+1:02d}"
 
-    # Handle ID collision safely
-    suffix = 1
-    while db.query(Institution).filter(Institution.id == new_id).first():
-        new_id = f"INST_{slug_base}_{count+1:02d}_{suffix}"
-        suffix += 1
+@router.post("", status_code=status.HTTP_201_CREATED, dependencies=[Depends(require_super_admin)])
+def create_institution(payload: InstitutionCreateRequest, db: Session = Depends(get_db)):
+    """Registers a new college or university campus (System Administrator only)."""
+    slug_base = "".join(c for c in payload.name if c.isalnum()).upper()[:12] or "CAMPUS"
+    new_id = f"INST_{slug_base}_{uuid.uuid4().hex[:8].upper()}"
+    campus_code = (payload.campus_code or f"{slug_base[:4]}{uuid.uuid4().hex[:4].upper()}").strip().upper()
+    city = payload.city.strip()
 
     corridors = [
-        {"id": "AREA_A", "name": f"{payload.city} West Corridor", "bearing_deg": 270.0},
-        {"id": "AREA_B", "name": f"{payload.city} South Hub", "bearing_deg": 180.0},
-        {"id": "AREA_C", "name": f"{payload.city} South-East", "bearing_deg": 135.0},
-        {"id": "AREA_D", "name": f"{payload.city} North Corridor", "bearing_deg": 0.0},
-        {"id": "AREA_E", "name": f"{payload.city} North-West", "bearing_deg": 315.0},
+        {"id": "AREA_A", "name": f"{city} West Corridor", "bearing_deg": 270.0},
+        {"id": "AREA_B", "name": f"{city} South Hub", "bearing_deg": 180.0},
+        {"id": "AREA_C", "name": f"{city} South-East", "bearing_deg": 135.0},
+        {"id": "AREA_D", "name": f"{city} North Corridor", "bearing_deg": 0.0},
+        {"id": "AREA_E", "name": f"{city} North-West", "bearing_deg": 315.0},
     ]
 
     try:
-        # Deactivate previous active institutions
-        db.query(Institution).update({Institution.is_active: False})
-
+        db.query(Institution).update({Institution.is_active: False}, synchronize_session=False)
         new_inst = Institution(
             id=new_id,
             name=payload.name.strip(),
-            campus_code=(payload.campus_code or slug_base[:6]).strip(),
-            city=payload.city.strip(),
-            district=(payload.district or payload.city).strip(),
+            campus_code=campus_code,
+            city=city,
+            district=(payload.district or city).strip(),
             state=payload.state.strip(),
             campus_lat=payload.campus_lat,
             campus_lng=payload.campus_lng,
-            depot_address=(payload.depot_address or f"{payload.name} Main Gate Depot, {payload.city}").strip(),
+            depot_address=(payload.depot_address or f"{payload.name.strip()} Main Gate Depot, {city}").strip(),
             total_fleet_size=payload.total_fleet_size,
             default_capacity=payload.default_capacity,
             is_active=True,
-            corridors=corridors
+            corridors=corridors,
         )
         db.add(new_inst)
         db.commit()
         db.refresh(new_inst)
-    except Exception as err:
+    except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error registering institution: {str(err)}")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"An institution with campus_code '{campus_code}' already exists.",
+        )
+    except Exception as exc:
+        db.rollback()
+        logger.error("Database error registering institution '%s': %s", payload.name, exc)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to register institution.",
+        )
 
     return {
         "success": True,
         "message": f"Successfully registered and activated campus: {new_inst.name}",
-        "institution": new_inst.to_dict()
+        "institution": new_inst.to_dict(),
     }

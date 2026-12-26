@@ -7,7 +7,7 @@ This document outlines the responsibilities, input/output contracts, internal al
 ## 1. Data Ingestion & Synthesis Engine (`core/data`)
 * **Purpose**: Ingest real or synthetic transit records, clean student registrations, anonymize PII, and generate training datasets.
 * **Key Components**:
-  - `anonymizer.py`: Computes salted SHA-256 hashes of student identifiers (`student_hash = SHA256(student_id + salt)`).
+  - `anonymizer.py`: Computes deterministic HMAC-SHA256 digests of student identifiers (`hmac.new(salt, message, hashlib.sha256)`) with optional scope prefix.
   - `synthetic_generator.py`: Generates realistic multi-zone transit networks (5 geographic zones, 45+ stops, 50 buses, 2,200 registrations, 90 days of historical demand observations with exam and weather spikes).
 * **Inputs**: Raw CSV/Excel or programmatic parameters.
 * **Outputs**: Relational database records (`stops`, `buses`, `registrations`, `demand_obs`, `calendar`).
@@ -76,11 +76,12 @@ This document outlines the responsibilities, input/output contracts, internal al
 ---
 
 ## 7. Frontend User Interfaces (`frontend/src`)
-* **Transport Office Dashboard (`views/OfficeDashboard.jsx`)**:
-  - KPI metric cards (Standing passenger reduction %, Fleet utilization, Active buses).
-  - Leaflet Map: Displays stops with crowding heatmap indicators, route lines, and vehicle depots.
+* **Transport Office Console (`pages/office/*` via `layouts/OfficeLayout.jsx`)**:
+  - 7 route views covering overview KPIs, daily 4-step planning, route maps, fleet & driver CRUD, dispatch manifest/approval, CSV ingestion, and simulation reports.
+  - Leaflet Map (`components/LeafletMap.jsx`): Displays stops, corridor overlays, route lines, and campus hub depot markers.
   - Recharts: Visualizes status quo vs. optimized fleet distribution and demand forecasts.
   - Backtesting Simulation Panel: Interactive date-range benchmark trigger.
+  - *(Note: `views/OfficeDashboard.jsx` is a superseded legacy component kept unimported in the tree.)*
 * **Student View (`views/StudentView.jsx`)**:
   - Quick stop finder and route lookup.
   - Assigned bus card with scheduled departure, pickup time, and crowd level badge.

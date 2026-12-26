@@ -51,9 +51,10 @@ def test_workflow_student_profile_lookup():
     assert data["campus_arrival"] == "08:30 AM"
     assert data["seat_guarantee"] == "CONFIRMED_NO_STANDING"
 
-def test_workflow_student_roster_is_the_source_of_truth():
-    """The commuter roster is served by the API so the frontend need not duplicate it."""
-    response = client.get("/api/workflow/students")
+def test_workflow_student_roster_is_the_source_of_truth(admin_headers):
+    """The commuter roster is admin-gated and served by the API as the source of truth."""
+    assert client.get("/api/workflow/students").status_code == 401
+    response = client.get("/api/workflow/students", headers=admin_headers)
     assert response.status_code == 200
     data = response.json()
     assert data["total_students"] == len(data["students"]) >= 1
@@ -82,9 +83,9 @@ def test_student_endpoints_reject_unknown_roll_numbers():
     assert opt_out.status_code == 404
 
 
-def test_known_roster_students_all_resolve():
+def test_known_roster_students_all_resolve(admin_headers):
     """Every roster entry must return a usable profile."""
-    roster = client.get("/api/workflow/students").json()["students"]
+    roster = client.get("/api/workflow/students", headers=admin_headers).json()["students"]
     for student in roster:
         res = client.get(f"/api/workflow/student-profile?roll_no={student['roll_no']}")
         assert res.status_code == 200, student["roll_no"]
@@ -92,27 +93,32 @@ def test_known_roster_students_all_resolve():
 
 
 def test_workflow_student_opt_out_and_reconfirm():
-    """Verify real-time attendance opt-out and seat release workflow."""
+    """Verify real-time attendance opt-out and seat release workflow for an explicit date."""
     roll = "21CS104"
-    
-    # 1. Opt out
+    target_date = "2026-10-15"
+
+    # 1. Opt out for target_date
     res_opt_out = client.post("/api/workflow/student-opt-out", json={
         "student_roll": roll,
-        "traveling_today": False
+        "traveling_today": False,
+        "date": target_date,
     })
     assert res_opt_out.status_code == 200
     data_opt_out = res_opt_out.json()
     assert data_opt_out["traveling_today"] is False
     assert "released" in data_opt_out["message"].lower()
-    
-    # Check profile reflects opt out
-    res_prof = client.get(f"/api/workflow/student-profile?roll_no={roll}&date=2026-10-15")
+
+    # Check profile on matching date reflects opt out (and another date is NOT contaminated)
+    res_prof = client.get(f"/api/workflow/student-profile?roll_no={roll}&date={target_date}")
     assert res_prof.json()["traveling_today"] is False
-    
-    # 2. Re-confirm
+    res_other = client.get(f"/api/workflow/student-profile?roll_no={roll}&date=2026-10-16")
+    assert res_other.json()["traveling_today"] is True
+
+    # 2. Re-confirm on target_date
     res_reconfirm = client.post("/api/workflow/student-opt-out", json={
         "student_roll": roll,
-        "traveling_today": True
+        "traveling_today": True,
+        "date": target_date,
     })
     assert res_reconfirm.status_code == 200
     data_reconfirm = res_reconfirm.json()
@@ -186,13 +192,16 @@ def test_workflow_upload_stops_csv_benchmark_comparison(admin_headers):
     assert benchmark["manual"]["standing_passengers"] == 15
     assert benchmark["manual"]["overloaded_buses"] == 1
     
-    # BUSify optimized strictly eliminates standing
-    assert benchmark["optimized"]["standing_passengers"] == 0
-    assert benchmark["optimized"]["overloaded_buses"] == 0
-    
-    # Financial/operational savings are calculated
+    # Optimized metrics are computed honestly from actual route loads (never hardcoded 0)
+    opt_routes = benchmark["optimized"]["routes"]
+    expected_opt_standing = sum(max(0, r["riders"] - r["capacity"]) for r in opt_routes)
+    expected_opt_overloaded = sum(1 for r in opt_routes if r["riders"] > r["capacity"])
+    assert benchmark["optimized"]["standing_passengers"] == expected_opt_standing
+    assert benchmark["optimized"]["overloaded_buses"] == expected_opt_overloaded
+
+    # Financial/operational savings are calculated consistently
     savings = benchmark["savings"]
-    assert savings["standing_reduced"] == 15
+    assert savings["standing_reduced"] == max(0, benchmark["manual"]["standing_passengers"] - expected_opt_standing)
     assert "annual_savings_inr" in savings
     assert "km_saved_daily" in savings
 
