@@ -22,7 +22,7 @@ def _normalize_bus_id(bus_id: str) -> str:
     cleaned = (bus_id or "").strip().upper()
     if not cleaned:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Bus ID cannot be empty.",
         )
     return cleaned

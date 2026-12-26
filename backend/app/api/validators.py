@@ -35,20 +35,20 @@ def parse_iso_date(date_str: str | None, *, default_today: bool = True) -> str:
         if default_today:
             return today_ist_str()
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Date is required in YYYY-MM-DD format.",
         )
     cleaned = date_str.strip()
     if not _DATE_RE.match(cleaned):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=f"Invalid date '{cleaned}'. Expected YYYY-MM-DD.",
         )
     try:
         parsed = datetime.strptime(cleaned, "%Y-%m-%d").date()
     except ValueError:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=f"Invalid calendar date '{cleaned}'. Expected valid YYYY-MM-DD.",
         )
     return parsed.isoformat()
@@ -60,7 +60,7 @@ def validate_area_id(area_id: str | None) -> str | None:
     cleaned = area_id.strip().upper()
     if cleaned not in AREAS_CONFIG:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=f"Unknown area_id '{area_id}'. Valid areas: {sorted(AREAS_CONFIG.keys())}",
         )
     return cleaned
@@ -70,7 +70,7 @@ def validate_scenario(scenario: str | None) -> str:
     cleaned = (scenario or "REGULAR").strip().upper()
     if cleaned not in VALID_SCENARIOS:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=f"Invalid scenario '{scenario}'. Valid scenarios: {sorted(VALID_SCENARIOS)}",
         )
     return cleaned
@@ -80,7 +80,7 @@ def validate_slot(slot: str | None) -> str:
     cleaned = (slot or "morning").strip().lower()
     if cleaned not in VALID_SLOTS:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=f"Invalid slot '{slot}'. Valid slots: {sorted(VALID_SLOTS)}",
         )
     return cleaned
@@ -90,7 +90,7 @@ def validate_direction(direction: str | None) -> str:
     cleaned = (direction or "MORNING_PICKUP").strip().upper()
     if cleaned not in VALID_DIRECTIONS:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=f"Invalid direction '{direction}'. Valid directions: {sorted(VALID_DIRECTIONS)}",
         )
     return cleaned
@@ -101,17 +101,17 @@ def validate_coords(lat: float | None, lon: float | None) -> tuple[float, float]
         return None
     if lat is None or lon is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Both campus_lat and campus_lng must be provided together.",
         )
     if not (math.isfinite(lat) and math.isfinite(lon)):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Coordinates must be finite numbers.",
         )
     if not (-90.0 <= lat <= 90.0) or not (-180.0 <= lon <= 180.0):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Coordinates out of bounds (lat [-90, 90], lon [-180, 180]).",
         )
     return (lat, lon)

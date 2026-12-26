@@ -42,7 +42,7 @@ def run_simulation(req: SimulateRequest = Body(default_factory=SimulateRequest))
         )
     if sim_status == "ERROR":
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=result.get("message") or "Simulation failed due to invalid parameters.",
         )
     return result

@@ -547,21 +547,21 @@ def approve_daily_dispatch_plan(
     manifest_rows = manifest_payload.get("manifest", [])
     if not manifest_rows:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Cannot approve empty manifest: no routes scheduled.",
         )
 
     unassigned = [m for m in manifest_rows if m["bus_code"] == "UNASSIGNED"]
     if unassigned:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=f"Cannot approve dispatch: {len(unassigned)} route(s) lack assigned vehicles due to fleet shortage.",
         )
 
     assigned_buses = [m["bus_code"] for m in manifest_rows]
     if len(assigned_buses) != len(set(assigned_buses)):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail="Duplicate bus assignment detected in manifest.",
         )
 
@@ -574,7 +574,7 @@ def approve_daily_dispatch_plan(
         key = d_name.lower()
         if key in seen_drivers:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=(
                     f"Duplicate driver assignment: '{d_name}' is assigned to both "
                     f"'{seen_drivers[key]}' and '{m['bus_code']}'."
@@ -591,7 +591,7 @@ def approve_daily_dispatch_plan(
     invalid_buses = set(assigned_buses) - db_active_ids
     if invalid_buses:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            status_code=422,
             detail=f"Assigned buses are inactive or missing from database: {sorted(invalid_buses)}",
         )
 
@@ -1164,7 +1164,7 @@ def parse_and_benchmark_csv(
         raw_rows.append(row)
         if len(raw_rows) > _MAX_CSV_ROWS:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=f"CSV exceeds maximum allowed limit of {_MAX_CSV_ROWS} rows.",
             )
     if not raw_rows:
@@ -1201,7 +1201,7 @@ def parse_and_benchmark_csv(
             student_count = max(1, min(10_000, int(parsed_count)))
         except ValueError:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                status_code=422,
                 detail=f"Row {idx + 1}: invalid student_count '{count_str}'.",
             )
 
@@ -1225,17 +1225,17 @@ def parse_and_benchmark_csv(
                 cand_lng = float(lng_str)
             except ValueError:
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    status_code=422,
                     detail=f"Row {idx + 1}: invalid latitude/longitude values.",
                 )
             if not (math.isfinite(cand_lat) and math.isfinite(cand_lng)):
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    status_code=422,
                     detail=f"Row {idx + 1}: coordinates must be finite numbers.",
                 )
             if not (-90.0 <= cand_lat <= 90.0) or not (-180.0 <= cand_lng <= 180.0):
                 raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    status_code=422,
                     detail=f"Row {idx + 1}: coordinates out of bounds.",
                 )
             if abs(cand_lat) >= 0.001 or abs(cand_lng) >= 0.001:

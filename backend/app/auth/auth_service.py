@@ -39,7 +39,7 @@ _revocation_lock = threading.Lock()
 _revoked_jtis: dict[str, float] = {}
 
 # ─── Bearer token extractors ───────────────────────────────────────────────────
-_bearer_scheme = HTTPBearer(auto_error=True)
+_bearer_scheme = HTTPBearer(auto_error=False)
 _optional_bearer_scheme = HTTPBearer(auto_error=False)
 
 
@@ -132,9 +132,15 @@ def _decode_and_validate(token: str) -> dict:
 
 # ─── Token validation dependencies ────────────────────────────────────────────
 def require_auth(
-    credentials: Annotated[HTTPAuthorizationCredentials, Depends(_bearer_scheme)],
+    credentials: Annotated[Optional[HTTPAuthorizationCredentials], Depends(_bearer_scheme)] = None,
 ) -> dict:
     """Validates JWT Bearer tokens; raises HTTP 401 if missing, expired, revoked, or invalid."""
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return _decode_and_validate(credentials.credentials)
 
 
